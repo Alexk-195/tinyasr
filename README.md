@@ -74,8 +74,8 @@ WER %, second pass (beam 4) / streaming (greedy)
 |  |  | Japanese (Hiragana) (CER) | 5.37 / 11.62 | 16.41 / 18.66 |
 |  |  | Japanese (Katakana) (CER) | 5.40 / 11.59 | 16.34 / 18.87 |
 | `he` (69M) | 36.1 MiB | Hebrew | 21.36 / 26.57 | 9.91 / 13.03 |
-| `kk-ky` (70M) | 36.0 MiB | Kazakh | 8.31 / 12.56 | 13.30 / 21.45 |
-|  |  | Kyrgyz | 10.94 / 14.37 | 12.99 / 19.36 |
+| `kk-ky` (70M) | 36.0 MiB | Kazakh | 7.74 / 11.12 | 17.86 / 25.92 |
+|  |  | Kyrgyz | 9.96 / 12.92 | 12.64 / 22.02 |
 | `th-lo` (67M) | 35.1 MiB | Thai (CER) | 6.21 / 7.53 | 2.60 / 3.56 |
 |  |  | Lao (CER) | 13.10 / 15.23 | 4.15 / 6.68 |
 | `my` (66M) | 34.2 MiB | Burmese (CER) | 6.51 / 9.52 | – |
@@ -100,6 +100,12 @@ WER %, second pass (beam 4) / streaming (greedy)
 | `yue` (73M) | 37.9 MiB | Cantonese (CER) | 11.12 / 16.83 | 6.94 / 10.03 |
 | `lt-lv` (67M) | 35.1 MiB | Lithuanian | 11.99 / 24.13 | 8.26 / 18.06 |
 |  |  | Latvian | 6.97 / 15.92 | 6.04 / 11.32 |
+| `ku` (67M) | 35.1 MiB | Kurmanji | 32.33 / 39.55 | 11.55 / 14.91 |
+|  |  | Sorani | 26.58 / 33.90 | 19.64 / 24.28 |
+| `tt-ba` (70M) | 36.0 MiB | Tatar | — | 7.40 / 11.82 |
+|  |  | Bashkir | — | 5.91 / 9.55 |
+| `mn` (67M) | 35.0 MiB | Mongolian | 11.76 / 15.49 | 14.53 / 21.04 |
+| `tg` (67M) | 35.0 MiB | Tajik | 11.86 / 20.82 | 6.03 / 22.54 |
 
 ### License
 
