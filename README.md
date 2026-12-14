@@ -37,7 +37,7 @@ WER %, second pass (beam 4) / streaming (greedy)
 | [`uz`](#uzbek-kotib) (64M) | 32.6 MiB | Uzbek (Latin) | 10.06 / 12.95 | 7.05 / 9.32 |
 |  |  | Uzbek (Mixed) | 9.69 / 12.67 | 6.81 / 9.24 |
 |  |  | Uzbek (Cyrillic) | 9.95 / 12.86 | 6.93 / 9.36 |
-| `en-fa` (60M) | 28.7 MiB | Persian | 5.87 / 7.23 | 14.29 / 15.98 |
+| `fa` (66M) | 34.2 MiB | Persian | 6.59 / 9.03 | 17.50 / 20.46 |
 | `en-km` (60M) | 28.7 MiB | Khmer (CER) | 8.21 / 9.95 | — |
 | `ar` (62M) | 29.8 MiB | Arabic | 4.73 / 5.21 | 5.95 / 6.53 |
 | `id-ms` (62M) | 29.9 MiB | Indonesian | 5.59 / 7.54 | 5.61 / 10.19 |
@@ -105,7 +105,11 @@ WER %, second pass (beam 4) / streaming (greedy)
 | `tt-ba` (70M) | 36.0 MiB | Tatar | — | 7.40 / 11.82 |
 |  |  | Bashkir | — | 5.91 / 9.55 |
 | `mn` (67M) | 35.0 MiB | Mongolian | 11.76 / 15.49 | 14.53 / 21.04 |
-| `tg` (67M) | 35.0 MiB | Tajik | 11.86 / 20.82 | 6.03 / 22.54 |
+| `tg` (67M) | 35.0 MiB | Tajik | 11.45 / 16.73 | 5.36 / 16.74 |
+| `tk` (67M) | 35.0 MiB | Turkmen | — | 15.03 / 26.93 |
+| `am` (66M) | 35.0 MiB | Amharic | 18.13 / 21.70 | 27.25 / 40.48 |
+| `be` (66M) | 35.1 MiB | Belarusian | 10.18 / 18.61 | 13.84 / 33.81 |
+| `bn` (66M) | 34.2 MiB | Bengali | 14.11 / 16.08 | 10.22 / 18.27 |
 
 ### License
 
