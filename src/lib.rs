@@ -9,6 +9,9 @@
 //! - [`Transcription`]: a finished recording. Only the full-context pass, over sentence-sized pieces cut at pauses;
 //!   words come out piece by piece as they are decoded (an iterator).
 //!
+//! Spoken language identification is here too: [`lid`] (tinylid; C API in include/tinylid.h), which can hear only the
+//! speech Silero VAD finds in the audio ([`lid::Model::speech`]).
+//!
 //! Every model is a file the caller hands over as bytes ([`Files`]): the recognizer (.tzf, int4, with its end-of-turn
 //! head; uncompressed - the host unzips a .tzf.gz) and Silero VAD straight from its ONNX file. Languages are codes the
 //! model file names (`"en"`, `"uz_cyrillic"`, ...; [`Models::langs`]), with their writing rules: the library knows none
@@ -36,6 +39,7 @@ extern crate alloc;
 mod compat;
 mod fbank;
 mod kernels;
+pub mod lid;
 mod model;
 #[cfg(feature = "c-api")]
 mod ffi;
