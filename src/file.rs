@@ -24,7 +24,11 @@ const LONG: usize = 75;
 pub struct Transcription<'m> {
     m: &'m Models,
     audio: Vec<f32>, // whole frames
-    vf: Vec<bool>,
+    vf: Vec<bool>, // speech flags per frame, from the start: as far as the pieces have needed them (see `heard_to`)
+    frames: usize, // all of them
+    vad: VadState, // where the VAD is: its state, whether it's in speech, the samples it has heard
+    vad_in: bool,
+    vad_done: usize,
     lang: usize,
     langs: Vec<usize>, // places among the model's languages; the recognizer picks among them for each piece
     beam: usize,
@@ -43,24 +47,44 @@ impl<'m> Transcription<'m> {
     pub fn new(m: &'m Models, audio: &[f32], langs: &[&str], beam: usize) -> Transcription<'m> {
         let mut a = audio.to_vec();
         a.resize(a.len().div_ceil(FR as usize) * FR as usize, 0.0);
-        // speech flags per 40 ms frame, from p > vad_on until p <= vad_off (as live)
-        let (vad_on, vad_off) = (m.asr.vad_on, m.asr.vad_off);
-        let mut vf = Vec::with_capacity(a.len() / FR as usize);
-        let (mut st, mut on, mut done) = (VadState::new(), false, 0);
-        for f in 0..a.len() / FR as usize {
-            let end = (f + 1) * FR as usize;
-            while done + CHUNK <= end {
-                let p = m.vad.chunk(&mut st, &a[done..done + CHUNK]);
-                on = p > vad_on || (on && p > vad_off);
-                done += CHUNK;
-            }
-            vf.push(on);
-        }
+        let frames = a.len() / FR as usize;
         let langs = allowed(m, langs);
         Transcription {
-            m, audio: a, vf, lang: langs[0], langs, beam: beam.max(1), open0: 0, ctx: 0, ended: true, last_end: 0.0,
+            m, audio: a, vf: Vec::with_capacity(frames), frames, vad: VadState::new(), vad_in: false, vad_done: 0,
+            lang: langs[0], langs, beam: beam.max(1), open0: 0, ctx: 0, ended: true, last_end: 0.0,
             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(), eof: false,
         }
+    }
+
+    /// The speech flags (per 40 ms frame, from p > vad_on until p <= vad_off, as live) up to frame `to` (or the end):
+    /// the VAD goes on from where it stopped, so they are the same as heard all at once, and a long recording's first
+    /// piece doesn't wait for all of it to be heard.
+    fn heard_to(&mut self, to: usize) {
+        let to = to.min(self.frames);
+        let (vad_on, vad_off) = (self.m.asr.vad_on, self.m.asr.vad_off);
+        for f in self.vf.len()..to {
+            let end = (f + 1) * FR as usize;
+            while self.vad_done + CHUNK <= end {
+                let p = self.m.vad.chunk(&mut self.vad, &self.audio[self.vad_done..self.vad_done + CHUNK]);
+                self.vad_in = p > vad_on || (self.vad_in && p > vad_off);
+                self.vad_done += CHUNK;
+            }
+            self.vf.push(self.vad_in);
+        }
+    }
+
+    /// The first frame of speech from `from` on, if any (heard as far as it takes).
+    fn speech_from(&mut self, from: usize) -> Option<usize> {
+        const STEP: usize = 250; // 10 s heard at a time
+        let mut i = from;
+        while i < self.frames {
+            self.heard_to(i + STEP);
+            if let Some(f) = (i..self.vf.len()).find(|&f| self.vf[f]) {
+                return Some(f);
+            }
+            i = self.vf.len();
+        }
+        None
     }
 
     /// The language's code (with several: of the last piece).
@@ -96,8 +120,17 @@ impl Iterator for Transcription<'_> {
     fn next(&mut self) -> Option<Vec<Word>> {
         let m = self.m;
         if let Some(ref para) = m.para {
+            if self.pending.is_empty() && !self.eof {
+                match m.with_threads(|| self.next_here()) {
+                    Some(w) => self.pending.push_back((w, self.lang)),
+                    None => self.eof = true,
+                }
+            }
+            // a piece tinypar asks nothing about (a recording's first ~300 characters…) reads no lookahead: it's out
+            // at once, the same as after the pieces below are decoded
+            let ready = self.pending.front().is_some_and(|(w, _)| !self.para.reads_lookahead(w));
             // Buffer up to 4 upcoming pieces (~10-16 sentences) so tinypar has rich bidirectional future context!
-            while !self.eof && self.pending.len() < 5 {
+            while !ready && !self.eof && self.pending.len() < 5 {
                 match m.with_threads(|| self.next_here()) {
                     Some(w) => self.pending.push_back((w, self.lang)),
                     None => self.eof = true,
@@ -117,7 +150,7 @@ impl Iterator for Transcription<'_> {
 
 impl Transcription<'_> {
     fn next_here(&mut self) -> Option<Vec<Word>> {
-        let n = self.vf.len();
+        let n = self.frames;
         // one language: when the end-of-turn head ends the sentence, the piece is decoded from the encoder output the
         // head has just read: one encoder pass, not two. That audio ends 0.24 s into the pause, with no silence added
         // (the head needs it so: with 0.8 s more silence heard, its P falls from ~0.95 to ~0.4); the words come out
@@ -125,9 +158,11 @@ impl Transcription<'_> {
         // silence added, no last words lost)
         let share = self.langs.len() == 1 && self.m.asr.has_head();
         loop {
-            let first = (self.open0..n).find(|&i| self.vf[i])?;
+            let first = self.speech_from(self.open0)?;
             // the piece: up to 3 s of silence, at most CAP of audio from its first speech
             let cap_end = first + (CAP / FR) as usize;
+            // its flags, the 0.24 s looked into after it, and some for the words' times (see `out`)
+            self.heard_to(cap_end + 6 + (SR / FR) as usize);
             let (mut b, mut quiet, mut eou) = (first, 0, false);
             let mut pre = None; // the frame map and encoder output the head read
             let mut heard = None; // and where its audio stops (s)

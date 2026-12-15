@@ -852,6 +852,29 @@ impl ParaState {
         out
     }
 
+    /// Whether [`Self::format_piece`] would ask the model about a sentence of `ws` now (the same steps, without the
+    /// model): if not, it reads no lookahead, and the piece comes out the same before the pieces after it are decoded
+    /// (a recording's first ~300 characters, sentences going on from the piece before).
+    pub(crate) fn reads_lookahead(&self, ws: &[Word]) -> bool {
+        let (mut first, mut prev_ended, mut total) = (self.hist_sents.is_empty(), self.prev_ended, self.total_chars);
+        for sp in split_into_sentences(ws.to_vec()) {
+            let text = join_words(&sp);
+            if text.is_empty() {
+                continue;
+            }
+            let ends_here = sp.last().is_some_and(|w| is_sent_end(&w.text));
+            total += text.chars().count();
+            let merged = !first && (!prev_ended || starts_lowercase(&text));
+            first = false;
+            prev_ended = ends_here;
+            if merged || total < MIN_PARA_CHARS {
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn split_texts(ws: &[Word]) -> Vec<String> {
         split_into_sentences(ws.to_vec()).into_iter().map(|p| join_words(&p)).filter(|s| !s.is_empty()).collect()
     }
