@@ -38,7 +38,16 @@ int32_t tinylid_predict(const TinylidModel *m, const float *audio, size_t n, uin
    tinylid_load, before the model is used from other threads. */
 void tinylid_set_threads(TinylidModel *m, uint32_t threads);
 
-/* tinylid_predict on the threads tinylid_set_threads allows (one parallel prediction at a time: another one meanwhile
+/* In place of tinylid_set_threads: tinylid_predict_parallel's steps go to your own pool (the library starts no
+   thread). parallel_for(user, count, task, ctx) must call task(ctx, i) for every i in [0, count), from any threads, in
+   any order, and return when all have finished; `threads`: how many it runs at once. The same types as tinyasr.h's
+   tinyasr_task / tinyasr_parallel_for, so one pool can serve both. NULL: one thread again. Call it right after
+   tinylid_load, before the model is used from other threads. */
+typedef void (*tinylid_task)(void *ctx, size_t i);
+typedef void (*tinylid_parallel_for)(void *user, size_t n, tinylid_task task, void *ctx);
+void tinylid_set_parallel_for(TinylidModel *m, tinylid_parallel_for parallel_for, void *user, uint32_t threads);
+
+/* tinylid_predict on the threads tinylid_set_threads (or tinylid_set_parallel_for) allows (one parallel prediction at a time: another one meanwhile
    runs on its caller's thread alone). The same result as tinylid_predict. */
 int32_t tinylid_predict_parallel(const TinylidModel *m, const float *audio, size_t n, uint32_t sample_rate,
                                  int32_t exact, float *probs_out);

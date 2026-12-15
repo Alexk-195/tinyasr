@@ -9,6 +9,7 @@
 //! int32_t tinylid_predict(const void* m, const float* audio, size_t n, uint32_t sample_rate,
 //!                         int32_t exact, float* probs_out);     // probs_out[num_languages]; 0 = ok
 //! void   tinylid_set_threads(void* m, uint32_t threads);      // before sharing m; std builds only
+//! void   tinylid_set_parallel_for(void* m, parallel_for, void* user, uint32_t threads); // the host's pool instead
 //! int32_t tinylid_predict_parallel(...);                   // tinylid_predict on those threads
 //! int32_t tinylid_restrict(const void* m, const float* probs, const char* langs, float* out);
 //!                         // probs limited to a comma-separated list of codes ("ru,en"); 0 = ok
@@ -72,6 +73,51 @@ pub unsafe extern "C" fn tinylid_set_threads(h: *mut Handle, threads: u32) {
     h.model.set_threads(threads as usize);
     #[cfg(not(feature = "std"))]
     let _ = (h, threads);
+}
+
+/// `tinylid_predict_parallel`'s bigger steps through the host's parallel-for (`threads`: how many it runs at once), as
+/// `tinyasr_set_parallel_for` (the same function types: one pool can serve both); NULL: one thread. Call it before
+/// the model is used from more than one thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinylid_set_parallel_for(h: *mut Handle, f: Option<crate::ffi::ParallelFor>, user: *mut core::ffi::c_void, threads: u32) {
+    let Some(h) = (unsafe { h.as_mut() }) else { return };
+    #[cfg(feature = "std")]
+    {
+        let Some(f) = f else {
+            h.model.set_threads(1);
+            return;
+        };
+        let user = User(user);
+        h.model.set_parallel_for(threads as usize, move |n, task: &(dyn Fn(usize) + Sync)| {
+            unsafe extern "C" fn tramp(ctx: *mut core::ffi::c_void, i: usize) {
+                // SAFETY: ctx is the `&task` below, alive until the host's parallel-for returns.
+                let task = unsafe { &*(ctx as *const &(dyn Fn(usize) + Sync)) };
+                task(i);
+            }
+            let ctx = &task as *const &(dyn Fn(usize) + Sync) as *mut core::ffi::c_void;
+            // SAFETY: the host's function, with its pointer; it returns only when every task has run.
+            unsafe { f(user.get(), n, tramp, ctx) };
+        });
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = (h, f, user, threads);
+}
+
+/// The host's `user` pointer, handed back to its parallel-for from whichever thread runs a step.
+#[cfg(feature = "std")]
+struct User(*mut core::ffi::c_void);
+// SAFETY: the host promises its parallel-for may be called from any thread (tinylid.h).
+#[cfg(feature = "std")]
+unsafe impl Send for User {}
+#[cfg(feature = "std")]
+unsafe impl Sync for User {}
+
+#[cfg(feature = "std")]
+impl User {
+    /// (a method: closures capture the whole wrapper, not its field)
+    fn get(&self) -> *mut core::ffi::c_void {
+        self.0
+    }
 }
 
 /// Silero VAD (silero_vad.onnx) for `tinylid_speech` (see `Model::set_vad`). Call it before the model is used from

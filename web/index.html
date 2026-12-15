@@ -223,17 +223,18 @@ onmessage = ev => {
 </script>
 
 <script id="lid-src" type="text/plain">
-// tinylid (spoken language ID, WebAssembly): {type:"init", wasm, model} -> {type:"ready", langs};
+// tinylid (spoken language ID; in tinyasr's WebAssembly, its own instance and helpers here): {type:"init", wasm,
+// model} -> {type:"ready", langs};
 // {type:"predict", id, x} -> {type:"probs", id, probs} (16 kHz mono, the clip's real length)
 let ex, h, n;
 onmessage = async ev => {
   const m = ev.data;
   if (m.type === "init") {
-    ex = await instantiate(m, "tinylid");
+    ex = await instantiate(m, "tinyasr");
     const b = new Uint8Array(m.model), p = ex.tinylid_alloc(b.length);
     mem().set(b, p);
     h = ex.tinylid_load(p, b.length); ex.tinylid_dealloc(p, b.length);
-    if (H) ex.tinylid_web_set_threads(h, H + 1);
+    if (H) ex.tinylid_set_parallel_for(h, ex.tinyasr_web_parallel_for(), 0, H + 1);
     n = ex.tinylid_num_languages(h);
     const langs = [];
     for (let i = 0; i < n; i++) langs.push(str(ex.tinylid_language(h, i)));
@@ -465,8 +466,6 @@ async function boot() {
   $("model").value = "auto";
   fillLangs();
   lidBoot().catch(err => console.warn("tinylid:", err));
-  // the relaxed-SIMD build where the browser has it (the same results, faster), else the plain one
-  const pick = name => get(name + "-relaxed.wasm").catch(() => null).then(b => b && WebAssembly.validate(b) ? b : get(name + ".wasm"));
   const [wasm, vad, para, mt] = await Promise.all([
     pick("tinyasr"),
     fetchModelFile(BASE + "silero_vad.onnx").then(r => r.arrayBuffer()).then(gunzip),
@@ -568,11 +567,14 @@ function langs() { if (auto()) return lastLang(); const M = MODELS[+$("model").v
 // ---- language auto-detect (tinylid) ----
 let lid = null, lidLangs = null, lidSeq = 0;
 const lidWait = {};
+// the relaxed-SIMD build where the browser has it (the same results, faster), else the plain one
+const pick = name => get(name + "-relaxed.wasm").catch(() => null).then(b => b && WebAssembly.validate(b) ? b : get(name + ".wasm"));
 async function lidBoot() {
+  // tinylid is in tinyasr's WebAssembly (the same files the recognizer loads: cached after the first)
   const [wasm, model, mt] = await Promise.all([
-    get("tinylid.wasm"),
+    pick("tinyasr"),
     fetchModelFile(BASE + "tinylid.bin").then(r => r.arrayBuffer()).then(gunzip),
-    threads > 1 ? get("tinylid-mt.wasm").catch(() => null) : null,
+    threads > 1 ? pick("tinyasr-mt").catch(() => null) : null,
   ]);
   lid = engineWorker("lid-src");
   lid.onmessage = ev => {
