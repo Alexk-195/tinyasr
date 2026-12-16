@@ -3,7 +3,7 @@ name = "tinyasr"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Rust library for running small Zipformer models, trained for speech recognition on device."
+description = "tinyasr is a lightweight speech recognition library and collection of quantized INT4 models bringing competitive, multilingual ASR accuracy at a tiny download size (~30–38 MiB per model) for 75 languages to every device — mobile, desktop, and browser (WebAssembly)."
 repository = "https://github.com/dkaraush/tinyasr"
 include = ["src/**", "include/**", "Cargo.toml", "README.md", "LICENSE"]
 
