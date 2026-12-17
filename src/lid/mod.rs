@@ -203,11 +203,14 @@ impl Model {
             return Err("not a tinylid v1 model file");
         }
         let (n_mels, d, heads, n_layers, n_langs) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-        if heads == 0 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs > 4096 {
+        // d >= 4: `sinusoids` divides by `half - 1` with `half = d / 2`, so d = 0 underflowed and d = 2 gave a division by zero
+        // (inf increment, NaN positions). d must be a positive even number with half >= 2.
+        if heads == 0 || d % heads != 0 || d % 2 != 0 || d < 4 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs == 0 || n_langs > 4096 {
             return Err("bad model header");
         }
         let ffn = (0..n_layers).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
-        if ffn.iter().any(|&f| f > 65536) {
+        // f = 0 made fc1 / fc2 empty matrices (k = 0), and `gemm_rows` divides by k: a crafted file panicked in predict.
+        if ffn.iter().any(|&f| f == 0 || f > 65536) {
             return Err("bad model header");
         }
         // A code may carry its close languages after a NUL ("uk\0ru"): older runtimes hand codes out NUL-terminated
@@ -842,6 +845,71 @@ fn softmax(x: &mut [f32]) {
 #[cfg(test)]
 mod restrict_tests {
     use super::*;
+
+
+    /// Builds a tiny all-f32 model file (n_mels = 1) for the loader / predict robustness tests.
+    fn tiny_model(d: u32, layers: &[u32], n_langs: u32) -> Vec<u8> {
+        let mut b = b"TLID".to_vec();
+        let u = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+        for v in [1, 1, d, 1, layers.len() as u32, n_langs] {
+            u(&mut b, v);
+        }
+        for &f in layers {
+            u(&mut b, f);
+        }
+        for i in 0..n_langs {
+            b.extend_from_slice(&[2, b'a' + i as u8, b'a']);
+        }
+        b.extend(core::iter::repeat(0u8).take(N_BINS * 4)); // mel filters
+        let mat = |b: &mut Vec<u8>, r: u32, c: u32| {
+            b.push(0);
+            u(b, r);
+            u(b, c);
+            b.extend((0..r * c).flat_map(|i| (0.01 * (i % 7) as f32).to_le_bytes()));
+        };
+        mat(&mut b, d, 3);
+        mat(&mut b, d, 1);
+        mat(&mut b, d, 3 * d);
+        mat(&mut b, d, 1);
+        for &f in layers {
+            for (r, c) in [(d, 1), (d, 1), (d, d), (d, 1), (d, d), (d, d), (d, 1), (d, d), (d, 1), (d, 1), (d, 1), (f, d), (f, 1), (d, f), (d, 1)] {
+                mat(&mut b, r, c);
+            }
+        }
+        for (r, c) in [(d, 1), (d, 1), (1, d), (1, 1), (d, 1), (d, 1), (n_langs, d), (n_langs, 1)] {
+            mat(&mut b, r, c);
+        }
+        b
+    }
+
+    #[test]
+    fn tiny_model_predicts() {
+        let m = Model::from_bytes(&tiny_model(4, &[8], 2)).unwrap();
+        assert_eq!(m.predict(&[0.1; 1000], Mode::Fast).len(), 2);
+        assert_eq!(m.predict(&[], Mode::Fast).len(), 2);
+    }
+
+    #[test]
+    fn degenerate_models_do_not_panic() {
+        for (layers, langs) in [(&[0u32][..], 2), (&[8][..], 0), (&[][..], 2)] {
+            if let Ok(m) = Model::from_bytes(&tiny_model(4, layers, langs)) {
+                let _ = m.predict(&[0.1; 1000], Mode::Fast);
+                let _ = m.predict(&[], Mode::Exact);
+            }
+        }
+    }
+
+    /// A header with d = 0, 2 (half - 1 would be 0 / underflow in `sinusoids`) or odd is rejected at load.
+    #[test]
+    fn bad_dimensions_are_rejected() {
+        for d in [0u32, 2, 3] {
+            let mut b = b"TLID".to_vec();
+            for v in [1u32, 1, d, 1, 0, 0] {
+                b.extend_from_slice(&v.to_le_bytes()); // version, n_mels, d, heads, n_layers, n_langs
+            }
+            assert!(Model::from_bytes(&b).is_err(), "d = {d}");
+        }
+    }
 
     #[test]
     fn kurdish_codes() {

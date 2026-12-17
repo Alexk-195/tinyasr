@@ -850,6 +850,11 @@ impl ZapEncoder {
         if ds_max % out_ds != 0 {
             return Err(SHAPE);
         }
+        // Every stack's factor must divide ds_max: `encode` pads to a multiple of ds_max and each stack reshapes by its own
+        // ds, so a mixed set (e.g. 2 and 3) would misalign silently.
+        if stacks.iter().any(|s| ds_max % s.ds != 0) {
+            return Err(SHAPE);
+        }
         let out_norm = RmsNorm::load(w, "encoder.out_norm")?;
         let embed = ZapEmbed::load(w, d0)?;
 
@@ -857,11 +862,13 @@ impl ZapEncoder {
     }
 
     /// Encode fbank features `(t x 80)` -> `(t_out x enc_dim)`, with `t_out = ceil(t' / out_ds)` and `t' = (t - 7) / 2`.
-    /// Returns an empty result for `t < 7`, a short `feats`, or a `lang_vec` not `d0` long.
+    /// Returns an empty result for `t < 9` (7 and 8 would give no frames anyway), a short `feats`, or a `lang_vec` not `d0` long.
     /// `chunk_size == 0` runs full-context. `chunk_size > 0` runs chunk-causal attention, with `chunk_size` and
     /// `left_frames` both in 50 Hz frames, so `left_frames / chunk_size` chunks of left context.
     pub fn encode(&self, feats: &[f32], t: usize, lang_vec: &[f32], chunk_size: usize, left_frames: usize) -> (Vec<f32>, usize) {
-        if t < 7 || feats.len() < t * 80 || lang_vec.len() != self.d0 {
+        // t < 9, not 7: t = 7 or 8 leaves 2 rows after the first two convolutions, and the third (`t - 3` in `conv3_swash`)
+        // underflowed (panic in debug, a huge allocation in release) before the `tc == 0` check could return. 9 is the first t with tc >= 1.
+        if t < 9 || feats.len() < t * 80 || lang_vec.len() != self.d0 {
             return (Vec::new(), 0);
         }
         let (mut e, tc) = self.embed.forward(feats, t);

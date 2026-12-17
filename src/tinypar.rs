@@ -1084,10 +1084,23 @@ impl TinyPar {
 mod tests {
     use super::*;
 
+    /// Uncompressed .tpar for the tests: $TINYPAR_TEST_MODEL, else a skip (the shipped models/tinypar.tpar.gz is gzipped
+    /// and must be gunzipped first). Tests that need it return early when it is missing.
+    fn model_path() -> std::string::String {
+        std::env::var("TINYPAR_TEST_MODEL").unwrap_or_else(|_| std::string::String::from(concat!(env!("CARGO_MANIFEST_DIR"), "/models/tinypar.tpar")))
+    }
+    fn model_bytes() -> Option<Vec<u8>> {
+        let p = model_path();
+        let b = std::fs::read(&p).ok();
+        if b.is_none() {
+            std::eprintln!("skipping: tinypar model {p} not found (set TINYPAR_TEST_MODEL to an uncompressed .tpar)");
+        }
+        b
+    }
+
     #[test]
     fn tpar4_load_and_predict() {
-        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
-        let Ok(bytes) = std::fs::read(p) else { return };
+        let Some(bytes) = model_bytes() else { return };
         let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
         assert_eq!(m.lang_id("en"), m.lang_id("en-US"));
         assert_eq!(m.lang_id("zh-Hans"), m.lang_id("zh"));
@@ -1129,7 +1142,7 @@ mod tests {
         bad_sc.resize(bad_sc.len() + 2048, 0);
         assert!(TinyPar::from_bytes(&bad_sc).is_err());
         // Truncated real file
-        if let Ok(bytes) = std::fs::read("/home/uriel/projects/voice/tinypar_v5_q4g64.tpar") {
+        if let Some(bytes) = model_bytes() {
             assert!(TinyPar::from_bytes(&bytes[..bytes.len() - 10]).is_err());
             assert!(TinyPar::from_bytes(&bytes[..100]).is_err());
         }
@@ -1137,8 +1150,7 @@ mod tests {
 
     #[test]
     fn never_breaks_mid_sentence_across_pieces() {
-        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
-        let Ok(bytes) = std::fs::read(p) else { return };
+        let Some(bytes) = model_bytes() else { return };
         let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
         let mk = |s: &str| -> Vec<Word> {
             s.split_whitespace()

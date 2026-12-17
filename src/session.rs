@@ -1,4 +1,4 @@
-//! Live recognition: the logic of the web demo's worker (asr/tinyzipf/web/demo_template.html).
+//! Live recognition: the logic of the web demo's worker (`web/index.html` in this repo).
 //!
 //! One streaming pass (320 ms chunks) over all the audio gives the live text; the "open" region (after the last
 //! frozen sentence) is re-decoded with full context at every short pause and every 0.32 s of new audio (less often on a

@@ -17,7 +17,7 @@ typedef struct tinyasr_models tinyasr_models;
 typedef struct tinyasr_session tinyasr_session;
 typedef struct tinyasr_file tinyasr_file;
 
-/* Version of the library (its API and the model files it reads): 8. Adds optional paragraph / line-break formatting
+/* Version of the library (its API and the model files it reads): 9. Adds Zapformer arch=1 and the 2-layer causal gated Conv1d decoder (dec_conv2_k) on top of v8's optional paragraph / line-break formatting
  * via tinyasr_set_para (TPAR4 int4 model files). Reads Silero VAD v5 or v6 and TZF7 model files (which may set
  * per-model VAD thresholds "vad_on" / "vad_off"), TZF6 files (whose languages carry their writing rules: timed units
  * per character for Chinese, its own sentence ends 。？！), TZF5 files (which may give the first token block to the
