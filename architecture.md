@@ -409,20 +409,27 @@ This costs one full pass per language. With one language there is no extra cost.
 
 Found while reviewing the code (not yet fixed; no code was changed in this pass):
 
-- **Malformed LID model can panic.** `lid/mod.rs` accepts `d = 0` (the check at line ~206 passes because `0 % heads == 0`),
-  and the sinusoid code then computes `half - 1` with `half = 0` (line ~616). Debug builds panic; release wraps. Only a
-  corrupt file triggers it.
-- **Header version mismatch.** `include/tinyasr.h` says the version is 8; `tinyasr_version()` and `lib.rs` return 9.
-- **Zapformer streaming depends on the window start.** The causal sums restart at each encode window (section 4.1).
-  Whether that is intended is not documented.
-- **Zapformer divisibility is not checked.** `ZapEncoder::load` checks only `ds_max % out_ds`, not that every stack's `ds`
-  divides `ds_max`. Mixed factors (e.g. 2 and 3) would misalign the reshape silently.
-- **File-mode shared path has no 30 s cap.** The shared encoder path (section 8.3) uses the piece from its start without the
-  30 s limit that the separate path applies. A long leading silence could make one turn longer than 30 s.
-- **Test data path.** The `tinypar` unit tests hard-code a personal path (`/home/uriel/projects/voice/...`). They should use a
-  configurable path or a file in the repo.
-- **Stale references in comments.** `session.rs` names `asr/tinyzipf/web/demo_template.html`, which is not in this
-  checkout. `zapformer.rs` mentions `par::for_each`, which does not exist (`par::chunks_mut` is used).
+Fixed in commit `deeb23e`:
+
+- **Malformed LID model could panic.** `d = 0` and `d = 2` (the sinusoid `half - 1`), FFN width 0 and `n_langs = 0` are
+  now rejected at load. Tests cover them.
+- **Header version mismatch.** `include/tinyasr.h` now says 9, matching `tinyasr_version()`.
+- **Zapformer divisibility.** `ZapEncoder::load` now requires every stack's `ds` to divide `ds_max`.
+- **Zapformer short input.** `encode` returns empty for `t < 9`; `t = 7` or `8` underflowed in `conv3_swash`.
+- **Test data path.** The `tinypar` tests read `TINYPAR_TEST_MODEL` or `models/tinypar.tpar`, and skip when the file is
+  missing. The shipped model is gzipped; gunzip it first to run those tests.
+- **Stale comment references.** The `session.rs` module doc now points to `web/index.html`, and `zapformer.rs` no longer
+  mentions `par::for_each`.
+
+Still open (behaviour decisions, not changed):
+
+- **Zapformer streaming depends on the window start.** `CausalSeqNorm` restarts its running sums at the first row of each
+  encode call, and streaming re-encodes a trimmed window (`model.rs`, `max_f = 2*(left+chunk)+16`). The ballast prior
+  damps the effect. It is a bug only if streamed and full-context outputs must match; that has not been checked against a
+  model.
+- **File-mode shared path has no 30 s cap.** With one language and a head, `file.rs` feeds `compress(audio[open0..b])` to
+  `encode_audio` with no limit. The separate path caps at 750 frames (30 s). A piece is at most about 20 s of speech plus
+  leading silence and pauses, so the practical risk is small.
 - **Unverified claims in comments.** Some timing and accuracy figures in `lid/mod.rs`, `par.rs` (task-handout and wake-up
   costs) and `kernels.rs` (QuantF speedups, ln error) could not be checked from the repo.
 - **Tinypar file location.** The `.tpar` is shipped gzipped (`models/tinypar.tpar.gz`); the review agent looked only for the
