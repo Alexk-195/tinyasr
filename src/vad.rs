@@ -12,8 +12,11 @@ use crate::kernels::{Packed, gemm, sigmoid, tanh};
 use crate::compat::F32Ext;
 use crate::onnx::Graph;
 
+/// Samples per `Vad::chunk` call: 512 at 16 kHz is 32 ms.
 pub const CHUNK: usize = 512;
+/// Samples of the previous chunk that the STFT sees in front of each chunk.
 const CTX: usize = 64;
+/// LSTM hidden size (and cell size); the gate weights have 4 * H rows.
 const H: usize = 128;
 
 struct Conv {
@@ -22,6 +25,8 @@ struct Conv {
     stride: usize,
 }
 
+/// The model weights (shared, immutable). Built once from the ONNX bytes; the graph itself is not kept.
+/// Per-stream state is in `VadState`, so one `Vad` serves any number of streams.
 pub struct Vad {
     basis: Packed, // 258 x 256: rows 0..129 real, 129..258 imaginary
     convs: Vec<Conv>,
@@ -32,7 +37,8 @@ pub struct Vad {
     out_b: f32,
 }
 
-/// The running state of one audio stream.
+/// The running state of one audio stream: the LSTM's h and c (128 each) and the last 64 samples heard.
+/// Each stream needs its own; reuse it across consecutive `Vad::chunk` calls on that stream.
 #[derive(Clone)]
 pub struct VadState {
     h: Vec<f32>,
@@ -41,6 +47,7 @@ pub struct VadState {
 }
 
 impl VadState {
+    /// A fresh state for the start of a stream: zero LSTM state and zero context, i.e. as if preceded by silence.
     pub fn new() -> VadState {
         VadState { h: vec![0.0; H], c: vec![0.0; H], ctx: vec![0.0; CTX] }
     }
@@ -53,6 +60,9 @@ impl Default for VadState {
 }
 
 impl Vad {
+    /// Parses silero_vad.onnx and copies out the 16 kHz branch's weights into packed matrices. Accepts v6 (`16k/`
+    /// tensor names) or v5 (`If_0_then_branch__Inline_0__` names); returns an error string if the weights are missing
+    /// or a tensor has an unexpected size.
     pub fn from_onnx(b: &[u8]) -> Result<Vad, &'static str> {
         let g = Graph::parse(b)?;
         // weights of the 16 kHz branch: v6 prefixes them with "16k/", v5 with "If_0_then_branch__Inline_0__"
@@ -72,6 +82,7 @@ impl Vad {
             if v.len() == n { Ok(v) } else { Err("silero_vad.onnx: a weight has an unexpected size (Silero VAD v5 or v6 expected)") }
         };
         let basis = wn("stft.forward_basis_buffer", 258 * 256)?;
+        // encoder.0..3: (in channels, out channels, stride); the first takes the 129 magnitude bins
         let mut convs = Vec::new();
         for (i, (cin, cout, stride)) in [(129, 128, 1), (128, 64, 2), (64, 64, 2), (64, 128, 1)].into_iter().enumerate() {
             let wt = wn(&alloc::format!("encoder.{i}.reparam_conv.weight"), cout * cin * 3)?;
@@ -89,10 +100,11 @@ impl Vad {
         })
     }
 
-    /// Speech probability of the next 512 samples.
+    /// Speech probability in [0, 1] for the next `CHUNK` (512) mono 16 kHz samples of stream `st`, and advances `st`.
+    /// Panics unless `x.len() == CHUNK`. Chunks must be fed in order on the same stream: the LSTM and context carry over.
     pub fn chunk(&self, st: &mut VadState, x: &[f32]) -> f32 {
         assert_eq!(x.len(), CHUNK);
-        // context + chunk, reflect-padded by 64 on the right
+        // context + chunk, reflect-padded by 64 on the right (the mirror skips the last sample, as reflect does)
         let n = CTX + CHUNK;
         let mut a = vec![0.0; n + 64];
         a[..CTX].copy_from_slice(&st.ctx);
@@ -101,7 +113,7 @@ impl Vad {
             a[n + i] = a[n - 2 - i];
         }
         st.ctx.copy_from_slice(&x[CHUNK - CTX..]);
-        // STFT magnitudes: 4 frames x 129 bins (time-major)
+        // STFT magnitudes: 4 frames x 129 bins (time-major); (640 - 256) / 128 + 1 = 4
         let t = (a.len() - 256) / 128 + 1;
         let mut frames = vec![0.0; t * 256];
         for (i, f) in frames.chunks_exact_mut(256).enumerate() {
@@ -109,6 +121,7 @@ impl Vad {
         }
         let spec = gemm(&frames, t, &self.basis, None);
         let mut h: Vec<f32> = spec.chunks_exact(258).flat_map(|r| (0..129).map(move |k| (r[k] * r[k] + r[129 + k] * r[129 + k]).sqrt())).collect();
+        // the strides (1, 2, 2, 1) take 4 frames to 1; each conv is im2col + gemm, then ReLU
         let (mut frames, mut ch) = (t, 129);
         for c in &self.convs {
             let out_t = (frames - 1) / c.stride + 1;
@@ -118,6 +131,7 @@ impl Vad {
             (frames, ch) = (out_t, c.w.n);
         }
         // one frame of 128 left: LSTM cell (gates i, f, g, o)
+        // b = b_ih + b_hh is added once, to the input side
         let gi = gemm(&h[..H], 1, &self.w_ih, Some(&self.b));
         let gh = gemm(&st.h, 1, &self.w_hh, None);
         for j in 0..H {

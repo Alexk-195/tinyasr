@@ -16,7 +16,7 @@
 //! int32_t tinylid_set_vad(void* m, const uint8_t* silero, size_t len); // before sharing m; 0 = ok
 //! int64_t tinylid_speech(const void* m, const float* audio, size_t n, float* out); // speech samples into out[n]
 //! int32_t tinylid_log_mel(const void* m, const float* audio, size_t n, uint32_t sample_rate,
-//!                         float* out);                     // out[80 * 3000], Whisper/Ear input
+//!                         float* out);                     // out[n_mels * 3000], Whisper/Ear input (n_mels from the model file)
 //! uint8_t* tinylid_alloc(size_t len); void tinylid_dealloc(uint8_t* p, size_t len);  // wasm only
 //! ```
 
@@ -27,11 +27,16 @@ use alloc::vec::Vec;
 
 use crate::lid::{Mode, Model};
 
+/// The C-side model handle (`TinylidModel *`): the loaded model plus its language codes as C strings, so
+/// `tinylid_language` can return a pointer that lives as long as the handle.
 pub struct Handle {
     model: Model,
     names: Vec<Vec<u8>>, // NUL-terminated language codes
 }
 
+/// Parses a tinylid model file (`len` bytes at `data`) into a new handle, or returns NULL if `data` is NULL or the
+/// bytes are not a valid model. The bytes are copied, so the caller may free them afterwards. Release the handle
+/// with `tinylid_free`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_load(data: *const u8, len: usize) -> *mut Handle {
     if data.is_null() {
@@ -47,6 +52,8 @@ pub unsafe extern "C" fn tinylid_load(data: *const u8, len: usize) -> *mut Handl
     }
 }
 
+/// Frees a handle from `tinylid_load`. NULL is a no-op. The handle and any language pointers from it are invalid
+/// afterwards, and no other thread may still be using the handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_free(h: *mut Handle) {
     if !h.is_null() {
@@ -54,11 +61,14 @@ pub unsafe extern "C" fn tinylid_free(h: *mut Handle) {
     }
 }
 
+/// Number of output classes (the length of every `probs` array); 0 for a NULL handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_num_languages(h: *const Handle) -> u32 {
     unsafe { h.as_ref() }.map_or(0, |h| h.names.len() as u32)
 }
 
+/// The NUL-terminated code of class `i` (`i < tinylid_num_languages`), valid until `tinylid_free`; NULL for a NULL
+/// handle or an out-of-range `i`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_language(h: *const Handle, i: u32) -> *const u8 {
     unsafe { h.as_ref() }.and_then(|h| h.names.get(i as usize)).map_or(core::ptr::null(), |n| n.as_ptr())
@@ -94,6 +104,7 @@ pub unsafe extern "C" fn tinylid_set_parallel_for(h: *mut Handle, f: Option<crat
                 let task = unsafe { &*(ctx as *const &(dyn Fn(usize) + Sync)) };
                 task(i);
             }
+            // The C side gets a thin pointer: a pointer to the fat `&dyn Fn` reference, which `tramp` casts back.
             let ctx = &task as *const &(dyn Fn(usize) + Sync) as *mut core::ffi::c_void;
             // SAFETY: the host's function, with its pointer; it returns only when every task has run.
             unsafe { f(user.get(), n, tramp, ctx) };
@@ -121,7 +132,7 @@ impl User {
 }
 
 /// Silero VAD (silero_vad.onnx) for `tinylid_speech` (see `Model::set_vad`). Call it before the model is used from
-/// more than one thread. 0, or -1 when the data isn't a Silero VAD v5 / v6 (or a NULL pointer).
+/// more than one thread. 0, or -1 when the data isn't a Silero VAD v5 / v6 (or a NULL model or data pointer).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_set_vad(h: *mut Handle, data: *const u8, len: usize) -> i32 {
     let Some(h) = (unsafe { h.as_mut() }) else { return -1 };
@@ -135,7 +146,8 @@ pub unsafe extern "C" fn tinylid_set_vad(h: *mut Handle, data: *const u8, len: u
 }
 
 /// Only the speech in mono 16 kHz audio (see `Model::speech`), end to end in `out` (`n` floats at most): how many
-/// samples, or -1 without `tinylid_set_vad` (or with a NULL pointer).
+/// samples, or -1 without `tinylid_set_vad` (or with a NULL pointer). The speech ranges are copied in order, and
+/// the audio after the last whole 512-sample VAD chunk is never part of a range, so it is dropped.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_speech(h: *const Handle, audio: *const f32, n: usize, out: *mut f32) -> i64 {
     let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
@@ -153,6 +165,10 @@ pub unsafe extern "C" fn tinylid_speech(h: *const Handle, audio: *const f32, n: 
     at as i64
 }
 
+/// Language probabilities for `n` mono float samples in [-1, 1] at `sample_rate` (16 kHz, or any rate in
+/// `RATES`, resampled first), written as `tinylid_num_languages` floats to `probs_out`. `exact != 0` pads to 30 s as
+/// in training (`Mode::Exact`); otherwise only the real audio is used (`Mode::Fast`). Returns 0, or -1 for a NULL
+/// handle or pointer or an unsupported rate; nothing is written then.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_predict(
     h: *const Handle,
@@ -165,7 +181,7 @@ pub unsafe extern "C" fn tinylid_predict(
     unsafe { predict(h, audio, n, sample_rate, exact, probs_out, false) }
 }
 
-/// `tinylid_predict` on the threads `tinylid_set_threads` allows; the same result.
+/// `tinylid_predict` on the threads `tinylid_set_threads` (or `tinylid_set_parallel_for`) allows; the same result.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_predict_parallel(
     h: *const Handle,
@@ -178,8 +194,10 @@ pub unsafe extern "C" fn tinylid_predict_parallel(
     unsafe { predict(h, audio, n, sample_rate, exact, probs_out, true) }
 }
 
+/// Shared body of `tinylid_predict` and `tinylid_predict_parallel` (`parallel` picks the thread-pool path).
 unsafe fn predict(h: *const Handle, audio: *const f32, n: usize, sample_rate: u32, exact: i32, probs_out: *mut f32, parallel: bool) -> i32 {
     let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
+    // RATES already contains SAMPLE_RATE; the explicit check only documents the common case.
     if audio.is_null() || probs_out.is_null() || !(sample_rate == crate::lid::SAMPLE_RATE || crate::lid::RATES.contains(&sample_rate)) {
         return -1;
     }
@@ -196,7 +214,9 @@ unsafe fn predict(h: *const Handle, audio: *const f32, n: usize, sample_rate: u3
 
 /// `probs` (num_languages values from tinylid_predict) limited to the comma-separated codes in `langs`, as
 /// `Model::restrict`: a language outside the list gives its probability to its most likely listed close language
-/// (else to `other`). `out` holds num_languages values; `out` may equal `probs`. NULL or empty `langs`: a copy.
+/// (else to `other`, else it is dropped), and the result is renormalized. `out` holds num_languages values; `out` may
+/// equal `probs`. NULL or empty `langs`, or one that is not valid UTF-8, means no restriction: a copy. Returns 0, or
+/// -1 for a NULL handle or pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_restrict(h: *const Handle, probs: *const f32, langs: *const core::ffi::c_char, out: *mut f32) -> i32 {
     let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
@@ -212,7 +232,9 @@ pub unsafe extern "C" fn tinylid_restrict(h: *const Handle, probs: *const f32, l
     0
 }
 
-/// Whisper log-mel (n_mels x 3000, channel-major) of the first 30 s, for running Ear-style models.
+/// Whisper log-mel (n_mels x 3000, channel-major) of the first 30 s, for running Ear-style models. `out` must hold
+/// n_mels * 3000 floats (n_mels is the model's); audio at another rate is resampled to 16 kHz first. Returns 0, or
+/// -1 for a NULL handle or pointer or an unsupported rate.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_log_mel(h: *const Handle, audio: *const f32, n: usize, sample_rate: u32, out: *mut f32) -> i32 {
     let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
@@ -237,6 +259,7 @@ pub extern "C" fn tinylid_alloc(len: usize) -> *mut u8 {
     }
 }
 
+/// Frees a block from `tinylid_alloc`; `len` must be the length it was allocated with. NULL is a no-op.
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_dealloc(p: *mut u8, len: usize) {
@@ -245,6 +268,7 @@ pub unsafe extern "C" fn tinylid_dealloc(p: *mut u8, len: usize) {
     }
 }
 
+// Zero-length requests get one byte, so every block has a valid, non-zero-size layout that alloc and dealloc agree on.
 #[cfg(target_arch = "wasm32")]
 fn layout(len: usize) -> Option<core::alloc::Layout> {
     core::alloc::Layout::from_size_align(len.max(1), 16).ok()

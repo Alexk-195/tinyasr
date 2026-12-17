@@ -1,14 +1,18 @@
 //! Just enough of the ONNX format (protobuf) to take weights out of a model file: every tensor of the file
-//! (initializers and Constant nodes, subgraphs included), by name.
+//! (initializers and Constant nodes, subgraphs included), by name. Only `vad.rs` uses it (`Vad::from_onnx`); the
+//! recognizer's own `.tzf` container is parsed in `model.rs` and does not go through this module.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// One weight tensor as read from the file. Its element count equals the product of its dims (checked in `tensor`).
 pub struct Tensor {
     pub data: Data,
 }
 
+/// Element storage, by ONNX data type: F32 (1), U8 (2), I8 (3), I32 (6), I64 (7). Any other type is stored as an
+/// empty `U8` vector.
 pub enum Data {
     F32(Vec<f32>),
     U8(Vec<u8>),
@@ -30,11 +34,14 @@ impl Tensor {
     }
 }
 
+/// All named tensors of one ONNX model. Tensors from every subgraph share one flat namespace.
 pub struct Graph {
     pub tensors: BTreeMap<String, Tensor>,
 }
 
 impl Graph {
+    /// Parses the bytes of an ONNX `ModelProto` (graph = field 7) and collects its tensors. A later tensor with the
+    /// same name replaces an earlier one. Fails with "not an ONNX model" when the file has no graph field.
     pub fn parse(b: &[u8]) -> Result<Graph, &'static str> {
         let mut g = Graph { tensors: BTreeMap::new() };
         let mut found = false;
@@ -51,11 +58,13 @@ impl Graph {
         Ok(g)
     }
 
+    /// The tensor with this name, or the error "a weight is missing" (the same message for any missing name).
     pub fn tensor(&self, name: &str) -> Result<&Tensor, &'static str> {
         self.tensors.get(name).ok_or("ONNX model: a weight is missing")
     }
 
-    /// `depth`: how deep in subgraphs (bounded, so a crafted file cannot exhaust the stack).
+    /// GraphProto (node 1, initializer 5). `depth`: how deep in subgraphs (bounded, so a crafted file cannot exhaust
+    /// the stack).
     fn graph(&mut self, b: &[u8], depth: usize) -> Result<(), &'static str> {
         if depth > 8 {
             return Err("ONNX model: subgraphs nested too deep");
@@ -74,7 +83,9 @@ impl Graph {
         Ok(())
     }
 
-    /// NodeProto (output 2, op_type 4, attribute 5): a Constant's value, and the tensors of subgraphs (If branches).
+    /// NodeProto (output 2, op_type 4, attribute 5): a Constant's value, and the tensors of subgraphs (attribute g 6:
+    /// If branches, Loop and Scan bodies). Only the first output name is kept, and only a Constant with a `value`
+    /// attribute (t 5) registers a tensor; `value_float` and other Constant forms are ignored.
     fn node(&mut self, b: &[u8], depth: usize) -> Result<(), &'static str> {
         let (mut op, mut output, mut value) = (String::new(), None, None);
         for f in Fields(b) {
@@ -104,6 +115,8 @@ impl Graph {
 }
 
 /// TensorProto: dims 1, data_type 2, float_data 4, int32_data 5, int64_data 7, name 8, raw_data 9.
+/// Returns the name and the data; the element count from `dims` must match the data length, except for bool, string
+/// and undefined types.
 fn tensor(b: &[u8]) -> Result<(String, Tensor), &'static str> {
     let (mut dims, mut ty, mut name) = (Vec::new(), 0, String::new());
     let (mut raw, mut floats, mut i32s, mut i64s): (&[u8], Vec<f32>, Vec<i64>, Vec<i64>) = (&[], Vec::new(), Vec::new(), Vec::new());
@@ -128,6 +141,7 @@ fn tensor(b: &[u8]) -> Result<(String, Tensor), &'static str> {
     }
     let n = dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).ok_or("ONNX model: tensor too large")?;
     let le4 = |c: &[u8]| [c[0], c[1], c[2], c[3]];
+    // raw_data (little-endian) takes precedence over the typed field. The small integer types come from int32_data.
     let data = match ty {
         1 if !raw.is_empty() => Data::F32(raw.chunks_exact(4).map(|c| f32::from_le_bytes(le4(c))).collect()),
         1 => Data::F32(floats),
@@ -141,7 +155,8 @@ fn tensor(b: &[u8]) -> Result<(String, Tensor), &'static str> {
             Data::I64(raw.chunks_exact(8).map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).collect())
         }
         7 => Data::I64(i64s),
-        // other types (bool, strings) are never weights here
+        // other types (bool, string, float16, double, ...) are not decoded: an empty U8 vector, which the size check
+        // below rejects unless the tensor has no elements
         _ => Data::U8(Vec::new()),
     };
     let t = Tensor { data };
@@ -152,6 +167,7 @@ fn tensor(b: &[u8]) -> Result<(String, Tensor), &'static str> {
         Data::I32(v) => v.len(),
         Data::I64(v) => v.len(),
     };
+    // bool (9), string (8) and undefined (0) tensors are not size-checked
     if len != n && !matches!(ty, 9 | 8 | 0) {
         return Err("ONNX model: tensor size does not match its shape");
     }
@@ -160,6 +176,7 @@ fn tensor(b: &[u8]) -> Result<(String, Tensor), &'static str> {
 
 // ---- protobuf wire format
 
+/// One decoded protobuf field payload. A fixed64 field (wire type 1) is skipped over; its bytes are not kept.
 enum Value<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
@@ -201,6 +218,7 @@ impl<'a> Value<'a> {
         Ok(())
     }
 
+    /// A repeated float field: one fixed32 value, or a packed run of little-endian f32 values.
     fn floats(&self, out: &mut Vec<f32>) -> Result<(), &'static str> {
         match self {
             Value::Fixed32(v) => out.push(f32::from_bits(*v)),
@@ -211,6 +229,7 @@ impl<'a> Value<'a> {
     }
 }
 
+/// Reads a base-128 varint at `*p` and advances `*p`. At most 10 bytes (64 bits); longer input is an error.
 fn varint(b: &[u8], p: &mut usize) -> Result<u64, &'static str> {
     let mut v = 0u64;
     for shift in (0..64).step_by(7) {
@@ -264,6 +283,7 @@ impl<'a> Iterator for Fields<'a> {
             self.0 = &b[p..];
             Ok((key >> 3, v))
         })();
+        // after an error the iterator is empty, so the caller sees the error once and then stops
         if r.is_err() {
             self.0 = &[];
         }

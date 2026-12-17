@@ -1,15 +1,20 @@
-//! Float math that lives in `std` because it lowers to libm calls.
+//! Float math for `no_std` builds, where `core` has no `sqrt`, `ln`, `sin`, `round` and the like.
 //!
 //! In `std` builds this module is empty and the inherent methods are used; `no_std` builds call the host's C libm
 //! (on wasm32, Rust's compiler-builtins provides these symbols).
 
+// Call sites import these traits only without `std` (each `use crate::compat::...` is behind the same `cfg`), so
+// the method names resolve to these shims exactly when the inherent methods do not exist.
 #[cfg(not(feature = "std"))]
 pub(crate) use libm_shim::{F32Ext, F64Ext};
 
+// lib.rs denies `unsafe_code` crate-wide; the FFI calls below are the only unsafe code this module needs.
 #[cfg(not(feature = "std"))]
 mod libm_shim {
     #![allow(unsafe_code)]
 
+    // Resolved at link time against the host's libm (nothing is defined in Rust). Signatures follow the C ABI:
+    // `f32` is C `float`, `f64` is C `double`. `round` and `roundf` round half away from zero, as Rust's `round` does.
     unsafe extern "C" {
         fn sqrtf(x: f32) -> f32;
         fn floorf(x: f32) -> f32;
@@ -28,7 +33,8 @@ mod libm_shim {
         fn ceil(x: f64) -> f64;
     }
 
-    /// The libm-backed `f32` methods tinyasr uses.
+    /// The libm-backed `f32` methods tinyasr uses. `ln` is the natural logarithm (`logf`); `log10` is base 10.
+    /// `sin_cos` is two separate calls (`sinf`, `cosf`), since no combined symbol is declared above.
     pub(crate) trait F32Ext: Sized {
         fn log10(self) -> Self;
         fn sqrt(self) -> Self;
@@ -70,7 +76,8 @@ mod libm_shim {
         }
     }
 
-    /// The libm-backed `f64` methods tinyasr uses (tables built once at load).
+    /// The libm-backed `f64` methods tinyasr uses. `ln` is the natural logarithm (`log`), `powf` is `pow`.
+    /// Most calls are table setup (lid, zapformer), but `round` also runs per call (text.rs, session.rs).
     pub(crate) trait F64Ext {
         fn sin(self) -> Self;
         fn cos(self) -> Self;

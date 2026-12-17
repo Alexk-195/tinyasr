@@ -1,5 +1,6 @@
-//! Matrix kernels. Float: the micro-kernel is explicit NEON on aarch64; elsewhere it is written so LLVM
-//! auto-vectorizes it (SIMD128 on wasm, SSE on x86-64). Integer weights (`Quant`): see below.
+//! Matrix kernels. Float: the micro-kernel is explicit NEON on aarch64 and ARMv7, explicit AVX / AVX-512 on x86-64
+//! (`x86`, run-time detected); elsewhere it is written so LLVM auto-vectorizes it (SIMD128 on wasm, SSE2 on x86-64).
+//! Integer weights (`Quant`): see below.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -7,8 +8,9 @@ use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
 use crate::compat::F32Ext;
 
-// Micro-kernel tile: MR rows x NR columns of accumulators. aarch64 has 32 vector registers
-// (4x16 = 16 accumulators); wasm SIMD / x86-64 SSE have 16 (2x16 = 8).
+// Micro-kernel tile: MR rows x NR columns of accumulators. NR = 16 f32 = four 128-bit vectors per row, so MR = 6
+// is 24 vector accumulators (fits aarch64's 32 vector registers; the portable and AVX kernels use this MR too,
+// the AVX-512 kernel uses 12 rows). ARMv7 NEON has only 16 q registers, so it uses MR = 2 (8 accumulators).
 const NR: usize = 16; // output columns per panel
 #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
 const MR: usize = 2; // output rows per micro-kernel call (16 q registers: 2x16 = 8 accumulators)
@@ -22,7 +24,9 @@ const SMALL: usize = 16;
 /// Right-hand matrix packed into panels of NR output columns, k-major inside a panel, so the
 /// micro-kernel reads NR contiguous weights per k step (outer-product form, no reductions).
 pub struct Packed {
+    /// Output columns (rows of the source matrix b).
     pub n: usize,
+    /// Inner dimension (columns of the source matrix b).
     pub k: usize,
     data: Vec<f32>, // ceil(n / NR) panels x k x NR, zero-padded
 }
@@ -356,7 +360,7 @@ pub fn swoosh4(x: &mut [f32], shift: f32, c: f32) {
         for ch in x.chunks_exact_mut(4) {
             let v = vld1q_f32(ch.as_ptr());
             let y = vsubq_f32(v, f(shift));
-            // e^-|y| = 2^i 2^t (as `exp`)
+            // e^-|y| = 2^i 2^fr with t = i + fr (as `exp`)
             let t = vmaxq_f32(vminq_f32(vmulq_f32(vnegq_f32(vabsq_f32(y)), f(core::f32::consts::LOG2_E)), f(126.0)), f(-126.0));
             let i = vrndmq_f32(t);
             let fr = vsubq_f32(t, i);
@@ -421,11 +425,13 @@ pub fn log_sum_exp(v: &[f32], m: f32) -> f32 {
     m + e.iter().sum::<f32>().ln()
 }
 
+/// Logistic function 1 / (1 + e^-x), via `exp`.
 #[inline(always)]
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + exp(-x))
 }
 
+/// Hyperbolic tangent, written as 1 - 2 / (e^(2x) + 1) so it reuses `exp`. Accuracy follows `exp`.
 #[inline(always)]
 pub fn tanh(x: f32) -> f32 {
     1.0 - 2.0 / (exp(2.0 * x) + 1.0)
@@ -446,9 +452,9 @@ pub fn tanh(x: f32) -> f32 {
 //
 // Activations are quantized per call to int8 per row and per group (`pack_act`), interleaved the same way in pairs of
 // rows, so one 16-byte load is [row 2r: k..k+8 | row 2r+1: k..k+8]. A kernel call computes 2 x 2 output blocks for 1 to
-// 4 row pairs x the 4 output pairs of a panel; int32 sums are scaled into f32 at every group end.
+// 4 row pairs (1 or 2 except with i8mm) x the 4 output pairs of a panel; int32 sums are scaled into f32 at every group end.
 //
-// The `sdot` path (dotprod without i8mm) has its own panel layout instead (`lay4`, chosen at load): for every 4 k, two
+// The `sdot` path (dotprod without i8mm) has its own panel layout instead (`Lay::Dot4`, chosen by `Quant::new`): for every 4 k, two
 // 16-byte vectors of 4 outputs x those 4 k ([o0: k..k+4 | o1 | o2 | o3], then o4..o7) - the operand of `sdot` by
 // element, which multiplies them by 4 k of one activation row (a lane) into the 4 outputs' sums. int4: one vector per
 // 4 outputs and 8 k, low nibbles the 4 k at k, high nibbles those at k + 4. Activations: plain int8 rows (`pack_rows`).
@@ -461,7 +467,7 @@ pub enum Path {
     F32,
     /// Portable integer arithmetic (to check accuracy off-device).
     Scalar,
-    /// aarch64 without the dot-product extension: smull + sadalp.
+    /// aarch64 without the dot-product extension, and ARMv7 NEON: smull + sadalp.
     Neon,
     /// aarch64 `sdot` (ARMv8.2 dotprod).
     Dot,
@@ -479,8 +485,9 @@ const RPMAX: usize = 4;
 /// Lanes of a 2 x 2 result block (row offset, output offset), the `smmla` order: every pair-layout kernel hands it back.
 const MMLA_LANES: [(usize, usize); 4] = [(0, 0), (0, 1), (1, 0), (1, 1)];
 
-/// The integer kernel of this CPU. std builds: TINYASR_KERNEL=f32|scalar|neon|dot|i8mm forces one (for tests;
-/// one the CPU lacks is ignored); INT8_DOT=0 is TINYASR_KERNEL=f32.
+/// The integer kernel of this CPU, picked once. aarch64 std builds: `INT8_DOT=0` forces f32; otherwise
+/// `TINYASR_KERNEL=f32|scalar|neon|dot` forces one (`dot` is ignored without dotprod). `i8mm` is not a value
+/// this function reads. Other targets choose from `TINYASR_INT8` (see the x86-64 branch below).
 pub fn path() -> Path {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     return Path::Wasm;
@@ -547,8 +554,9 @@ pub fn path() -> Path {
     return Path::Neon;
     #[cfg(not(any(target_arch = "aarch64", all(target_arch = "arm", any(target_os = "android", target_os = "linux")), all(target_arch = "wasm32", target_feature = "simd128"))))]
     {
-        // the integer arithmetic of the ARM kernels: x86-64 with AVX by default (its own kernels, the same results),
-        // TINYASR_INT8=scalar (portable); TINYASR_INT8=0 or no AVX: f32
+        // the integer arithmetic off aarch64/arm: x86-64 with AVX uses its own kernels (`X86`, the same results) by
+        // default. std: TINYASR_INT8=0 gives f32, `scalar` the portable path; without AVX only `1` gives the portable
+        // path and anything else f32. no std: AVX gives `X86`, else f32.
         #[cfg(feature = "std")]
         {
             static P: std::sync::OnceLock<Path> = std::sync::OnceLock::new();
@@ -624,10 +632,15 @@ fn cpu_features() -> (bool, bool) {
 
 /// Integer weights (n x k, PyTorch Linear layout), packed as described above.
 pub struct Quant {
+    /// Output columns.
     pub n: usize,
+    /// Inner dimension (input features).
     pub k: usize,
+    /// Weights per scale: a multiple of 16 that divides k.
     group: usize,
+    /// int4 codes (two per byte) rather than int8.
     int4: bool,
+    /// Panel layout, fixed at construction from the path (`Quant::new`).
     lay: Lay,
     w: Vec<u8>,   // ceil(n / 8) panels of k * 8 (int8) or k * 4 (int4) bytes
     s: Vec<f32>, // ceil(n / 8) panels x k / group groups x 8 scales
@@ -636,7 +649,7 @@ pub struct Quant {
 /// The weight layout, chosen at load for the path that multiplies it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Lay {
-    /// Panels of 8 outputs in pairs (`smmla`, plain NEON, wasm, portable).
+    /// Panels of 8 outputs in pairs (`smmla`, plain NEON, wasm, x86-64, portable).
     Pair,
     /// Panels of 8 outputs, 4 outputs x 4 k per vector (`sdot` by element).
     Dot4,
@@ -649,7 +662,8 @@ impl Lay {
     }
 }
 
-/// Where weight (output o of a panel, k index kk) is in the panel: (byte, in the high nibble) - int4: nibbles.
+/// Where weight (output o of a panel, k index kk) is stored: (byte offset in the panel, whether an int4 value sits in the
+/// high nibble of that byte). The flag is always false for int8. See the layout notes above.
 #[inline(always)]
 fn place(lay: Lay, int4: bool, o: usize, kk: usize) -> (usize, bool) {
     match (lay, int4) {
@@ -660,7 +674,8 @@ fn place(lay: Lay, int4: bool, o: usize, kk: usize) -> (usize, bool) {
     }
 }
 
-/// Activations quantized to int8 per row and per group, rows interleaved in pairs (see above).
+/// Activations quantized to int8 per row and per group, rows interleaved in pairs (see above). Built per call by
+/// `pack_act` / `pack_act16` (or `pack_rows*` for the sdot layout), never stored.
 struct Act {
     q: Vec<i8>,   // ceil(m / 2) pairs x 2k
     s: Vec<f32>, // pairs x k / group x 4: the scale of each lane of a 2 x 2 block (the row's part of it)
@@ -707,7 +722,7 @@ impl Quant {
         self.k * self.lay.width() / if self.int4 { 2 } else { 1 }
     }
 
-    /// Weight (j, kk) as the kernels see it (int4: times 16) and its scale.
+    /// Weight (j, kk) as the kernels see it (int4: times 16) and its stored scale (int4: divided by 16 to match).
     fn at(&self, j: usize, kk: usize) -> (i8, f32) {
         let wd = self.lay.width();
         let (jp, o) = (j / wd, j % wd);
@@ -724,7 +739,8 @@ impl Quant {
 
     /// `gemm` with the activations at 16-bit precision, for layers where int8 activations would cost accuracy: every
     /// row x becomes two int8 rows, x ~ (255 hi + lo) * max / 32512 (`quant16`), multiplied by the same integer kernels
-    /// (twice the work of `gemm`), and the two products are added. Integer paths only.
+    /// (twice the work of `gemm`), and the two products are added. Integer paths only, not f32 or x86 (asserted in
+    /// `gemm_as`).
     fn gemm_wide(&self, a: &[f32], m: usize, bias: Option<&[f32]>) -> Vec<f32> {
         let n = self.n;
         let two = self.gemm_as(a, 2 * m, None, true);
@@ -1285,7 +1301,8 @@ fn quant8(x: &[f32], inv: f32, out: &mut [i8]) {
     }
 }
 
-/// One kernel call: rp (1, 2) row pairs x the 4 output pairs of one panel, 2 x 2 blocks of f32 into t[row pair][pair].
+/// One kernel call: rp row pairs x the 4 output pairs of one panel, 2 x 2 blocks of f32 into t[row pair][pair].
+/// rp is 1 or 2 on every path and up to RPMAX (4) on `Mmla`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn tile(path: Path, rp: usize, int4: bool, a: &[i8], sa: &[f32], w: &[u8], sw: &[f32], k: usize, g: usize, t: &mut [[[f32; 4]; 4]; RPMAX]) {
@@ -1510,8 +1527,8 @@ mod neon {
         }
     }
 
-    /// dotprod: per (row pair, output pair) and 8 k, sdot of [r0|r1] . [o0|o1] (r0 o0, r1 o1) and of [r1|r0] . [o0|o1]
-    /// (r1 o0, r0 o1), two lanes each; added pairwise at the group end: DOT_LANES. Two output pairs at a time (registers).
+    /// dotprod: `acc += w . a[lane $l]`, one `sdot` by element: the 4 activations of lane `$l` of register `$a` against
+    /// 4 outputs x 4 k in `$w` (one int32 lane per output). Used by `dot4`.
     macro_rules! sdot_lane {
         ($acc:expr, $w:expr, $a:expr, $l:literal) => {
             // sdot by element (vdotq_laneq_s32 is still unstable in core::arch)
@@ -2168,7 +2185,7 @@ pub struct QuantF {
 }
 
 impl QuantF {
-    /// On aarch64 with an integer kernel (`path`), the product runs on it with the activations at 16-bit precision
+    /// On aarch64 or ARMv7 NEON with an integer kernel (`path`) and k a multiple of 16, the product runs on it with the activations at 16-bit precision
     /// (`Quant::gemm_wide`: within ~1e-4 of the f32 product relative to the row's largest term, 3-7x faster) and the
     /// weights are stored for it alone.
     pub fn new(n: usize, k: usize, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize) -> f32) -> QuantF {
@@ -2253,7 +2270,8 @@ impl QuantF {
     }
 }
 
-/// `kernel_q8` written for auto-vectorization (wasm SIMD128, SSE): b = q * scale per weight, then the same sums.
+/// `kernel_q8` written for auto-vectorization (wasm SIMD128, SSE): b = q as f32, the sums of x * b, then the column
+/// scales once at the end.
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn kernel_q8<const R: usize>(a: &[f32], k: usize, panel: &[i8], sc: &[f32; NR], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
@@ -2279,7 +2297,7 @@ fn kernel_q8<const R: usize>(a: &[f32], k: usize, panel: &[i8], sc: &[f32; NR], 
     }
 }
 
-/// `kernel` with the panel widened in registers: b = (int8 -> f32) * scale, then the same fused multiply-adds.
+/// `kernel_q8` on NEON: the int8 panel widened to f32 in registers, fused sums of x * b, the column scales once at the end.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 #[allow(unsafe_code)]
@@ -2410,9 +2428,13 @@ impl Panels for QuantF {
     }
 }
 
+/// The weights of a `Linear`, by storage and kernel family.
 pub enum Weight {
+    /// f32 weights (`Packed`).
     F32(Packed),
+    /// Grouped int4 or int8 codes with a scale per group (`Quant`), for the integer kernels.
     Int(Quant),
+    /// int8 codes with one f32 scale per row (`QuantF`).
     I8(QuantF),
 }
 
@@ -2565,6 +2587,8 @@ pub enum IntX86 {
     Avx512Vnni,
 }
 
+/// The x86-64 integer kernel for this CPU: AVX-512 VNNI, else AVX-VNNI, AVX2 or AVX. std builds read `TINYASR_INT_X86`
+/// once: any value disables AVX-512 VNNI, and `avx2` also disables AVX-VNNI.
 #[cfg(target_arch = "x86_64")]
 pub fn int_x86() -> IntX86 {
     #[cfg(feature = "std")]
@@ -2960,7 +2984,7 @@ mod x86 {
     }
 
     /// `kernel_q8` (non-aarch64) for R rows x P consecutive panels (q: P x k x NR codes, sc, init: P x NR) on
-    /// AVX-512, the PR sums independent; per output the same operations in the same order: the same bits.
+    /// AVX-512, the R x P sums independent; per output the same operations in the same order: the same bits.
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
     pub unsafe fn q8p_avx512<const R: usize, const P: usize>(a: *const f32, k: usize, q: *const i8, sc: *const f32, init: *const f32, o: *mut f32, stride: usize) {
         // SAFETY: the caller's bounds (see the call).

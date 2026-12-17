@@ -10,9 +10,13 @@ use crate::compat::F32Ext;
 use crate::kernels::{self, Packed};
 use crate::Word;
 
+/// Rows of the hashed char n-gram embedding table (`emb.weight`).
 const NUM_BUCKETS: usize = 8192;
+/// Width of each char n-gram embedding bag (one bag each for the head, body and tail of a sentence).
 const EMB_DIM: usize = 64;
+/// Width of the per-language embedding appended to the input features.
 const LANG_EMB_DIM: usize = 16;
+/// Number of hand-made scalar features per sentence (length, punctuation, similarity, pause).
 const N_SCALARS: usize = 15;
 const IN_DIM: usize = EMB_DIM * 3 + N_SCALARS + LANG_EMB_DIM; // 223
 const D_MODEL: usize = 160;
@@ -20,15 +24,20 @@ const N_HEADS: usize = 4;
 const HEAD_DIM: usize = D_MODEL / N_HEADS; // 40
 const FFN_DIM: usize = 320;
 const N_LAYERS: usize = 4;
+/// Max sentences in one model call; the learned position table has this many rows.
 const MAX_POS: usize = 64;
-/// Minimum total transcript length (in Unicode chars) before inserting line / paragraph breaks.
+/// Minimum total transcript length (in Unicode chars) before any line / paragraph break is inserted; below it the
+/// model is not run.
 pub(crate) const MIN_PARA_CHARS: usize = 300;
 /// Minimum sentences and chars in the current paragraph before allowing a new \n\n break.
 const MIN_BLOCK_SENTS: usize = 2;
 const MIN_BLOCK_CHARS: usize = 180;
-/// Precision-balanced \n\n threshold (avoids the 2x over-splitting of raw max-F1 tau=0.34).
+/// Floor for the \n\n threshold: the effective value is max(header `tau_pp`, this). It avoids the 2x over-splitting of
+/// raw max-F1 tau=0.34 (the header default).
 const BALANCED_TAU_PP: f32 = 0.50;
 
+/// Weights of one pre-norm encoder layer: self-attention (`qkv`, `out`) and a GELU FFN (`ff1`, `ff2`), with
+/// LayerNorms `n1` (before attention) and `n2` (before the FFN).
 struct Layer {
     qkv_w: Packed,    // [480, 160]
     qkv_b: Vec<f32>,  // [480]
@@ -45,11 +54,14 @@ struct Layer {
 }
 
 /// Loaded tinypar model (read-only; shared across sessions / files on `Models`).
-/// Embeddings stay packed in q4g64 (~288 KB, L2-resident); all 18 Linear layers use
-/// `kernels::Packed` + `kernels::gemm_into` (AVX-512 / AVX2 / NEON / WASM SIMD128).
+/// Embeddings stay packed in q4g64 (~288 KiB with the f32 row scales, L2-resident); all 19 Linear layers use
+/// `kernels::Packed` + `kernels::gemm_into` (AVX-512 / AVX2 / NEON / WASM SIMD128). Their q4g64 weights are
+/// dequantized to f32 at load (`Packed` holds f32), so only the embedding table stays int4 in memory.
 pub(crate) struct TinyPar {
     lang_list: Vec<String>,
+    /// Header `tau_pp` (default 0.34), clamped to [0.05, 0.95]. Used as max(this, `BALANCED_TAU_PP`).
     pub(crate) tau_pp: f32,
+    /// Header `tau_nl` (default 0.45), clamped to [0.05, 0.95]: threshold for a single `\n`.
     pub(crate) tau_nl: f32,
     emb_q4: Vec<u8>,    // [8192 * 32] packed int4 nibbles (+8 offset)
     emb_sc: Vec<f32>,   // [8192] per-row scale (1 group of 64 per row!)
@@ -68,6 +80,8 @@ pub(crate) struct TinyPar {
     h3_b: Vec<f32>,     // [3]
 }
 
+/// IEEE 754 half precision to f32 (1-5-10 bits), including subnormals, inf and NaN. Used for the per-group scales and
+/// for f16 tensors in the file.
 #[inline]
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = ((bits >> 15) as u32) << 31;
@@ -92,11 +106,14 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
 }
 
+/// GELU, tanh approximation: 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))).
 #[inline]
 fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + kernels::tanh(0.7978845608 * (x + 0.044715 * x * x * x)))
 }
 
+/// LayerNorm over the whole slice (biased variance, eps 1e-5): `out = (x - mean) / std * w + b`.
+/// `w`, `b` and `out` have the same length as `x`.
 fn layer_norm(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
     let d = x.len();
     let inv_d = 1.0 / d as f32;
@@ -110,6 +127,7 @@ fn layer_norm(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
 
 // --- Minimal zero-dep JSON header parser for TPAR4 ---
 
+/// Strings of the first `"key": [ ... ]` array in `s`. Substring search only: no escapes, no nesting.
 fn find_json_str_array(s: &str, key: &str) -> Option<Vec<String>> {
     let needle = alloc::format!("\"{}\":", key);
     let pos = s.find(&needle)? + needle.len();
@@ -127,6 +145,7 @@ fn find_json_str_array(s: &str, key: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Number after the first `"key":` in `s`; `None` if the key is missing or the text does not parse.
 fn find_json_f32(s: &str, key: &str) -> Option<f32> {
     let needle = alloc::format!("\"{}\":", key);
     let pos = s.find(&needle)? + needle.len();
@@ -135,6 +154,9 @@ fn find_json_f32(s: &str, key: &str) -> Option<f32> {
     rest[..end].parse::<f32>().ok()
 }
 
+/// One entry of the header's `tensors` list. `numel` is the element count from `shape`. For `q4g64` tensors
+/// `n_packed` is the byte count of the nibbles and `n_scales` the byte count of the f16 group scales (2 bytes per
+/// 64 values). For f16 tensors `n_bytes` is the byte count (2 per element).
 struct TensorSpec {
     name: String,
     is_q4: bool,
@@ -144,6 +166,7 @@ struct TensorSpec {
     n_bytes: usize,
 }
 
+/// Unsigned integer after the first `"key":` in `s`; `None` if missing or not a number.
 fn find_json_usize(s: &str, key: &str) -> Option<usize> {
     let needle = alloc::format!("\"{}\":", key);
     let pos = s.find(&needle)? + needle.len();
@@ -152,6 +175,7 @@ fn find_json_usize(s: &str, key: &str) -> Option<usize> {
     rest[..end].parse::<usize>().ok()
 }
 
+/// String value after the first `"key":` in `s`; `None` if missing or not a quoted string.
 fn find_json_str(s: &str, key: &str) -> Option<String> {
     let needle = alloc::format!("\"{}\":", key);
     let pos = s.find(&needle)? + needle.len();
@@ -164,6 +188,8 @@ fn find_json_str(s: &str, key: &str) -> Option<String> {
     Some(String::from(&after[..q2]))
 }
 
+/// Parse the `"tensors"` list of the header. Each object is cut at its first `}`, so tensor objects must be flat.
+/// Returns `None` on any missing or malformed field.
 fn parse_tensors_header(hdr: &str) -> Option<Vec<TensorSpec>> {
     let pos = hdr.find("\"tensors\":")? + "\"tensors\":".len();
     let mut cur = &hdr[pos..];
@@ -193,6 +219,11 @@ fn parse_tensors_header(hdr: &str) -> Option<Vec<TensorSpec>> {
 }
 
 impl TinyPar {
+    /// Parse a `TPAR4` file. Layout: 8-byte magic `TPAR4\0\0\0`, u32 LE header length, a JSON header (`lang_list`,
+    /// optional `tau_pp` / `tau_nl`, and `tensors`), then the tensor blobs in header order. A q4g64 blob is the packed
+    /// nibbles followed by the f16 scales. An f16 blob is raw little-endian halves. Every length and offset is checked,
+    /// so corrupt input returns `Err` and does not panic. Only `emb.weight` is kept packed. Other tensors are
+    /// dequantized to f32 here, and tensors the code does not `take` are ignored.
     pub(crate) fn from_bytes(data: &[u8]) -> Result<TinyPar, &'static str> {
         if data.len() < 12 || &data[0..8] != b"TPAR4\0\0\0" {
             return Err("not a TPAR4 paragraph model");
@@ -265,6 +296,8 @@ impl TinyPar {
                     }
                     scales.push(v);
                 }
+                // Low nibble is the even element, high nibble the odd one; values are stored with a +8 offset and
+                // scaled by their 64-value group's scale.
                 let mut idx = 0usize;
                 for &byte in packed {
                     if idx >= sp.numel {
@@ -299,6 +332,7 @@ impl TinyPar {
             map.push((sp.name.clone(), vals));
         }
 
+        // Removes the named tensor from `map` (each is taken once) and checks its element count.
         let mut take = |name: &str, expect: usize| -> Result<Vec<f32>, &'static str> {
             let pos = map.iter().position(|(k, _)| k == name).ok_or("missing TPAR4 tensor")?;
             let (_, v) = map.swap_remove(pos);
@@ -336,6 +370,8 @@ impl TinyPar {
             });
         }
 
+        // Pair head: LN(2 * D_MODEL) -> Linear(2 * D_MODEL -> D_MODEL) -> GELU -> Linear(D_MODEL -> 3). `head.2` is GELU,
+        // which has no weights.
         let h_nw = take("head.0.weight", 2 * D_MODEL)?;
         let h_nb = take("head.0.bias", 2 * D_MODEL)?;
         let h1_w = Packed::from_rows(&take("head.1.weight", D_MODEL * 2 * D_MODEL)?, D_MODEL, 2 * D_MODEL);
@@ -350,13 +386,19 @@ impl TinyPar {
     }
 
     /// Map a tinyasr language tag ("en", "zh-Hans", "uz-Latn", "ar-EG") to our lang_id (0 = unk).
+    /// Only the subtag before the first `-` or `_` is compared, case-insensitively. An unknown language falls back to
+    /// index 0, which is the unknown slot only by convention: `lang_list[0]` is not checked to be "unk".
     pub(crate) fn lang_id(&self, code: &str) -> usize {
         let base = code.split(['-', '_']).next().unwrap_or("");
         self.lang_list.iter().position(|c| c.eq_ignore_ascii_case(base)).unwrap_or(0)
     }
 
-    /// Predict `[p0, p1, p2]` for each sentence `0..sents.len()` (break BEFORE sentence `i`).
-    /// `pauses[i]` is `Some(sec)` if real audio silence before sentence `i` is known, else `None`.
+    /// Predict `[p0, p1, p2]` for each sentence `0..sents.len()` (break BEFORE sentence `i`): p0 = space, p1 = `\n`,
+    /// p2 = `\n\n`, a softmax over the three. Entry 0 is not meaningful, since no break can precede the first sentence.
+    /// All sentences go through one non-causal transformer pass, so each output depends on the others passed in. Pass
+    /// at most `MAX_POS` sentences.
+    /// `pauses[i]` is `Some(sec)` if real audio silence before sentence `i` is known, else `None`. It is used only for
+    /// `i > 0`, clamped to 0..4 s. Both shipped callers pass `None`, so the pause features are always zero in them.
     pub(crate) fn predict_probs(&self, sents: &[&str], pauses: &[Option<f32>], lang_code: &str) -> Vec<[f32; 3]> {
         let n = sents.len();
         if n == 0 {
@@ -368,7 +410,9 @@ impl TinyPar {
         let c_sets: Vec<BTreeSet<String>> = sents.iter().map(|s| lexical_set(s)).collect();
         let w_sets: Vec<BTreeSet<String>> = sents.iter().map(|s| word_set(s)).collect();
 
-        // Build batched input features [n, IN_DIM], then single SIMD GEMM -> [n, D_MODEL]
+        // Build batched input features [n, IN_DIM], then single SIMD GEMM -> [n, D_MODEL].
+        // Row layout (IN_DIM = 223): three 64-dim char n-gram bags, over the first 24 chars, the first 220 chars and
+        // the last 20 chars of the sentence; then the 15 scalars; then the 16-dim language embedding.
         let mut feats = vec![0.0f32; n * IN_DIM];
 
         for i in 0..n {
@@ -414,6 +458,9 @@ impl TinyPar {
                 _ => (0.0, 0.0),
             };
 
+            // Scalars: 0 ln(1 + chars) / 5; 1 ln(1 + words) / 4; 2-7 final ? ! : or ellipsis, a digit, an opening quote
+            // or dash; 8-11 Jaccard of char n-gram sets (previous, previous two, previous three, next); 12 Jaccard of
+            // word sets (previous); 13-14 pause (sec / 4) and presence flag.
             let sc = &mut feat[3 * EMB_DIM..3 * EMB_DIM + N_SCALARS];
             sc[0] = (1.0 + clen).ln() / 5.0;
             sc[1] = (1.0 + wlen).ln() / 4.0;
@@ -440,6 +487,7 @@ impl TinyPar {
         for i in 0..n {
             let dst = &mut h[i * D_MODEL..(i + 1) * D_MODEL];
             layer_norm(&lin_in[i * D_MODEL..(i + 1) * D_MODEL], &self.in_nw, &self.in_nb, dst);
+            // Input path: LN, then GELU, then the learned position (positions past MAX_POS - 1 reuse the last row).
             let pos = i.min(MAX_POS - 1);
             let pe = &self.pos_emb[pos * D_MODEL..(pos + 1) * D_MODEL];
             for d in 0..D_MODEL {
@@ -463,7 +511,8 @@ impl TinyPar {
             }
             kernels::gemm_into(&norm_buf, n, &layer.qkv_w, Some(&layer.qkv_b), &mut qkv);
 
-            // 2. Multi-head self-attention
+            // 2. Multi-head self-attention. Each qkv row is [q | k | v], 160 values each; head h uses columns
+            // h*40..(h+1)*40 of each. Attention is full (no mask) over all n sentences, scaled by 1/sqrt(40).
             attn_out.fill(0.0);
             for head in 0..N_HEADS {
                 let ho = head * HEAD_DIM;
@@ -520,6 +569,7 @@ impl TinyPar {
         }
 
         // Batched pairwise head: concat(h[prev], h[i]) -> LN -> Linear(320->160) -> GELU -> Linear(160->3) -> softmax
+        // Sentence i is paired with i-1 (`prev` saturates to 0, so sentence 0 is paired with itself).
         let mut pairs_n = vec![0.0f32; n * 2 * D_MODEL];
         let mut pair_tmp = [0.0f32; 2 * D_MODEL];
         for i in 0..n {
@@ -549,6 +599,8 @@ impl TinyPar {
         probs
     }
 
+    /// Add the dequantized embedding row `bucket` into `out`: 32 bytes hold 64 nibbles (low nibble first), each
+    /// `(q - 8) * scale`, where `scale` is the row's f32 scale.
     #[inline]
     fn accum_emb_row(&self, bucket: usize, out: &mut [f32]) {
         let sc = self.emb_sc[bucket];
@@ -560,6 +612,9 @@ impl TinyPar {
         }
     }
 
+    /// Mean of the hashed char n-gram embeddings of `s` into `out` (64 values). The text is trimmed, lowercased and
+    /// padded with one space on each side. n is 2 if it contains CJK or Hangul (`is_cjk`), else 3. Text shorter than n
+    /// is hashed as one unit.
     fn embed_bag(&self, s: &str, out: &mut [f32]) {
         out.fill(0.0);
         let lower = s.trim().to_lowercase();
@@ -594,6 +649,7 @@ impl TinyPar {
     }
 }
 
+/// FNV-1a 32-bit hash of the UTF-8 bytes of an n-gram; the caller takes it mod `NUM_BUCKETS`.
 #[inline]
 fn fnv1a_32(bytes: &[u8]) -> u32 {
     let mut h: u32 = 2166136261;
@@ -604,11 +660,15 @@ fn fnv1a_32(bytes: &[u8]) -> u32 {
     h
 }
 
+/// CJK ideographs, Japanese kana (Hiragana and Katakana) and Hangul syllables. Texts with any of these use 2-char
+/// n-grams instead of 3 (or 4 for similarity sets), because one character carries more meaning.
 #[inline]
 fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF)
 }
 
+/// Char n-gram set of the first 220 chars of the lowercased sentence (n = 4, or 2 with CJK/Hangul). Input to the
+/// similarity features. A text shorter than n becomes a single element.
 fn lexical_set(s: &str) -> BTreeSet<String> {
     let lower = s.trim().to_lowercase();
     let chars: Vec<char> = lower.chars().take(220).collect();
@@ -630,6 +690,7 @@ fn lexical_set(s: &str) -> BTreeSet<String> {
     set
 }
 
+/// Set of lowercase word tokens (runs of letters, digits and `_`) of at least 3 chars. Shorter tokens are dropped.
 fn word_set(s: &str) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
     let mut cur = String::new();
@@ -650,6 +711,7 @@ fn word_set(s: &str) -> BTreeSet<String> {
     set
 }
 
+/// Jaccard similarity |a and b| / |a or b|; 0 when either set is empty.
 fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
@@ -658,7 +720,8 @@ fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
     inter as f32 / (a.len() + b.len() - inter) as f32
 }
 
-/// Split a slice of `Word` into individual sentence slices (ending at sentence-terminal punctuation).
+/// Split a Vec of `Word` into sentences (ending at sentence-terminal punctuation). Break tokens `\n` and `\n\n` are
+/// dropped first, so breaks from an earlier pass never survive a re-format.
 /// Never splits before a word starting with a lowercase letter (e.g., after abbreviations like "т.е." or "e.g.").
 fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
     let words: Vec<Word> = ws.into_iter().filter(|w| w.text != "\n" && w.text != "\n\n").collect();
@@ -678,11 +741,14 @@ fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
     out
 }
 
+/// True if the first alphabetic char of `s` is lowercase. False if there is no letter at all.
 #[inline]
 fn starts_lowercase(s: &str) -> bool {
     s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| c.is_lowercase())
 }
 
+/// True if the word ends a sentence: after stripping closing quotes and brackets, its last char is a terminal mark
+/// (Latin, CJK, Devanagari, Khmer, Myanmar, Ethiopic, Armenian, Arabic, Tibetan). A trailing ellipsis does not count.
 #[inline]
 fn is_sent_end(s: &str) -> bool {
     let t = s.trim_end_matches(|c: char| matches!(c, '"' | '\'' | '»' | '”' | ')' | ']'));
@@ -695,7 +761,8 @@ fn is_sent_end(s: &str) -> bool {
     matches!(c, '.' | '!' | '?' | '。' | '？' | '！' | '؟' | '।' | '॥' | '។' | '៕' | '။' | '።' | '։' | '۔' | '།')
 }
 
-/// Join a slice of `Word` into plain sentence text for tinypar feature extraction.
+/// Join a slice of `Word` into plain sentence text for tinypar feature extraction. Words are separated by one space,
+/// except where `Word::join` is set (no space before it). Break tokens are skipped.
 fn join_words(ws: &[Word]) -> String {
     let mut out = String::new();
     for (i, w) in ws.iter().enumerate() {
@@ -710,13 +777,15 @@ fn join_words(ws: &[Word]) -> String {
     out
 }
 
-/// Streaming / sliding-window paragrapher shared by both `Session` (live) and `Transcription` (full file).
+/// Streaming paragrapher for `Transcription` (file.rs): it formats one piece at a time, with lookahead from the pieces
+/// still buffered. `Session` does not use it; it runs `TinyPar::format_all` once at `finish`. Only the static
+/// `split_texts` is shared with session.rs.
 pub(crate) struct ParaState {
-    hist_sents: Vec<String>,
-    para_sents: usize,
-    para_chars: usize,
-    total_chars: usize,
-    prev_ended: bool,
+    hist_sents: Vec<String>, // recent sentence texts (at most 44), the model's left context
+    para_sents: usize,       // sentences in the open paragraph
+    para_chars: usize,       // chars in the open paragraph
+    total_chars: usize,      // chars seen so far; gates the first MIN_PARA_CHARS
+    prev_ended: bool,        // the last piece ended a sentence; if not, the next piece continues it (never breaks)
 }
 
 impl ParaState {
@@ -731,7 +800,13 @@ impl ParaState {
     }
 
     /// Format a piece of words `ws` using `para`, with multiple upcoming lookahead sentences (`lookahead_sents`)
-    /// for full bidirectional context.
+    /// for full bidirectional context. Returns the piece with break tokens inserted. A break is decided only for a
+    /// sentence that reaches the model: the recording's first sentence never does, nor does any sentence while
+    /// `total_chars` is below `MIN_PARA_CHARS`. A sentence is never broken when the previous piece did not end a
+    /// sentence or the sentence starts lowercase; it is merged into the last history sentence. A break token is a
+    /// `Word` with text `\n` or `\n\n`, zero duration at the sentence start and `join` set; the sentence's first word
+    /// also gets `join` set. Runs on the calling thread. In `Transcription` that is outside `with_threads`, so its
+    /// GEMMs are single-threaded.
     pub(crate) fn format_piece(
         &mut self,
         para: &TinyPar,
@@ -813,6 +888,9 @@ impl ParaState {
             let probs = para.predict_probs(&s_refs, &p_refs, lang_code);
             let [_, p1, p2] = probs[cur_idx];
 
+            // A single \n wins when p1 >= tau_nl and is the largest. Otherwise p2 >= tau_pp gives \n\n. A \n\n is
+            // demoted to no break if the open paragraph has under 2 sentences or 180 chars. Soft rule: at 8+ sentences
+            // the paragraph is split at p2 >= 0.22.
             let mut brk = if p1 >= para.tau_nl && p1 >= p2 {
                 1u8
             } else if p2 >= tau_pp {
@@ -855,6 +933,9 @@ impl ParaState {
     /// Whether [`Self::format_piece`] would ask the model about a sentence of `ws` now (the same steps, without the
     /// model): if not, it reads no lookahead, and the piece comes out the same before the pieces after it are decoded
     /// (a recording's first ~300 characters, sentences going on from the piece before).
+    /// It can return true for the recording's first sentence when that sentence alone reaches `MIN_PARA_CHARS`, though
+    /// `format_piece` never asks the model about it. The caller then only buffers a little more, and the output is
+    /// unchanged.
     pub(crate) fn reads_lookahead(&self, ws: &[Word]) -> bool {
         let (mut first, mut prev_ended, mut total) = (self.hist_sents.is_empty(), self.prev_ended, self.total_chars);
         for sp in split_into_sentences(ws.to_vec()) {
@@ -875,6 +956,8 @@ impl ParaState {
         false
     }
 
+    /// Plain text of each sentence of `ws`, as `split_into_sentences` cuts them, with empty ones dropped. Used to build
+    /// lookahead lists.
     pub(crate) fn split_texts(ws: &[Word]) -> Vec<String> {
         split_into_sentences(ws.to_vec()).into_iter().map(|p| join_words(&p)).filter(|s| !s.is_empty()).collect()
     }
@@ -901,7 +984,9 @@ impl TinyPar {
         }
         let pauses: Vec<Option<f32>> = vec![None; n];
 
-        // Run in windows of up to 60 sentences (MAX_POS = 64)
+        // Run in windows of up to 60 sentences (MAX_POS = 64). Consecutive windows overlap by 4 sentences, and each
+        // later window's first 4 predictions are dropped: those sentences had less left context. Entry 0 is never
+        // written, since sentence 0 cannot take a break.
         let mut all_probs: Vec<[f32; 3]> = vec![[1.0, 0.0, 0.0]; n];
         let mut start = 0usize;
         while start < n {

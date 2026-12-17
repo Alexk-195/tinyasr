@@ -3,9 +3,10 @@
 //! Activations are row-major `t x channels`. One set of weights runs both ways:
 //! - full context (`Model::full`): the second pass over a finished segment, no attention mask, each depthwise
 //!   convolution sees the whole segment;
-//! - streaming (`Stream`): 32-frame chunks at 50 Hz (64 feature frames, 640 ms) with 128 frames of left context,
-//!   carrying the attention keys/values, the nonlinear-attention input and the convolution tails between chunks,
-//!   as icefall's `streaming_forward` and the sherpa-onnx export do.
+//! - streaming (`Stream`): steps of `chunk` 50 Hz frames, where `chunk` is a model setting (16 in most files, 32 in
+//!   some). A step consumes `2 * chunk` feature frames, i.e. `chunk` × 20 ms of audio, and the encoder keeps
+//!   `left_context` 50 Hz frames of left context, carrying the attention keys/values, the nonlinear-attention input
+//!   and the convolution tails between chunks, as icefall's `streaming_forward` and the sherpa-onnx export do.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -21,10 +22,13 @@ use alloc::format;
 
 // ---------------------------------------------------------------------------------------------- weights
 
+/// A parsed .tzf file: its settings, its text settings (TZF3+), its tensors (taken out one by one while the model is
+/// built) and the vocabulary.
 pub struct Tensors<'a> {
     pub(crate) cfg: BTreeMap<String, i32>,
     pub(crate) text: BTreeMap<String, String>, // TZF3: text settings (language codes and rules)
     t: BTreeMap<String, (Vec<usize>, Data<'a>)>,
+    /// The vocabulary: one piece per token id (`▁` marks a word start).
     pub pieces: Vec<String>,
 }
 
@@ -94,6 +98,7 @@ impl Data<'_> {
     }
 }
 
+/// IEEE half-precision bits to f32 (the scales of TZF2+ integer tensors may be f16).
 fn f16(h: u16) -> f32 {
     let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
     let bits = if e == 0 {
@@ -117,6 +122,7 @@ fn f16(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// Result of reading a model file: the error is a fixed message.
 pub(crate) type R<T> = Result<T, &'static str>;
 
 const TRUNCATED: &str = "model file: truncated";
@@ -234,6 +240,7 @@ impl<'a> Tensors<'a> {
         usize::try_from(v).ok().filter(|v| (lo..=hi).contains(v)).ok_or(SETTING)
     }
 
+    /// A tensor as dims and f32 values (integer tensors are dequantized), removed.
     fn get(&mut self, k: &str) -> R<(Vec<usize>, Vec<f32>)> {
         let (d, v) = self.t.remove(k).ok_or(MISSING)?;
         let v = v.f32(&d); // integer tensors always have a row dimension (parse)
@@ -425,7 +432,8 @@ impl FeedForward {
     }
 }
 
-/// Rows `keep` from the end of cat(cache, new) become the new cache; returns the concatenation.
+/// The last `cache.len()` values of cat(cache, new) become the new cache (the cache keeps its size); returns the whole
+/// concatenation. Without a cache, `new` is returned as it is.
 fn cat_cache(cache: Option<&mut Vec<f32>>, new: Vec<f32>) -> Vec<f32> {
     match cache {
         None => new,
@@ -624,6 +632,7 @@ impl NonlinAttn {
     /// x += NonlinAttn(x). Uses head 0 of the attention weights.
     fn add_to(&self, x: &mut [f32], t: usize, wts: &[f32], tk: usize, cache: Option<&mut Vec<f32>>) {
         let hid = self.hid;
+        // `inp` gives three blocks of hid per row: [tanh input, gate, output gate]
         let z = self.inp.apply(x, t);
         let mut xs = zeros(t * hid);
         crate::par::chunks_mut(&mut xs, 64 * hid, t * hid * 16, |b, o| {
@@ -652,6 +661,9 @@ impl NonlinAttn {
     }
 }
 
+/// Zipformer2 convolution module: gated pointwise input, a causal depthwise conv (`half` taps, the current frame
+/// included) plus a chunkwise conv (centred kernel, zero outside the chunk, with learned edge scales), swoosh_r, then
+/// the output projection.
 struct Conv {
     inp: Linear,
     // weights tap-major (tap x dim), so the inner loops run over contiguous channels
@@ -734,6 +746,7 @@ pub struct LayerState {
     conv2: Vec<f32>,
 }
 
+/// One Zipformer2 layer (`Layer::forward` gives the module order).
 struct Layer {
     attn: AttnWeights,
     ff1: FeedForward,
@@ -750,6 +763,8 @@ struct Layer {
 }
 
 impl Layer {
+    /// x (t rows) through the layer. Order: FF1, nonlinear attention, self-attn-1, conv-1, FF2, bypass_mid, self-attn-2,
+    /// conv-2, FF3, BiasNorm, bypass (against the layer input). `st`: streaming state, updated.
     fn forward(&self, x: &mut Vec<f32>, t: usize, st: Option<&mut LayerState>, left: usize, masked: &[bool], pe: &[f32]) {
         let orig = copy(x);
         let tk = left + t;
@@ -783,6 +798,7 @@ impl Layer {
     }
 }
 
+/// One Zipformer2 stack: its layers at one width `dim`, run on frames downsampled by `ds` (1: no downsampling).
 struct Stack {
     layers: Vec<Layer>,
     dim: usize,
@@ -838,6 +854,7 @@ impl Stack {
     }
 }
 
+/// Runs the layers of one stack on x (t rows), with the relative-position encodings shared by all of them.
 fn run(layers: &[Layer], x: &mut Vec<f32>, t: usize, st: Option<&mut [LayerState]>, left: usize, masked: &[bool], pos_dim: usize) {
     // the relative-position encodings depend on (left, t) alone: once for all the layers of the stack
     let np = left + 2 * t - 1;
@@ -925,7 +942,8 @@ fn conv3c<const CIN: usize>(x: &[f32], t: usize, f: usize, lin: &Linear, st: usi
 }
 
 impl Embed {
-    /// Convolutions up to (not including) ConvNeXt: features (t x 80) -> (t' x 19 x 128), t' = (t - 7) / 2 + 1.
+    /// Convolutions up to (not including) ConvNeXt: features (t x 80) -> (t' x 19 x 128), t' = (t - 7) / 2 rounded down
+    /// (the three 3-tap time convolutions, the middle one at stride 2; so 2c + 13 features give c + 3 rows).
     /// `pad` rows of zeros before and after the output.
     fn convs(&self, feats: &[f32], t: usize, pad: usize) -> (Vec<f32>, usize) {
         // each output goes once the next convolution has read it
@@ -987,15 +1005,17 @@ pub struct Token {
 }
 
 
+/// The joiner: encoder and decoder projections to the joint width, and per language the output rows of its allowed ids.
 struct Joiner {
     enc: Linear,
     dec: Linear,
     out: Vec<(Linear, Vec<u32>)>, // per language: output rows of the allowed ids (shared + English + own), the ids
 }
 
+/// Encoder frames (25 Hz, 2 s) the end-of-turn head reads.
+pub const HEAD_K: usize = 50;
 /// End-of-turn head (eou_head.py): P(the speaker has finished) from the second pass's last `HEAD_K` encoder frames
 /// (attention pooled + the last one) and the decoder output after the last text tokens. Optional in the file.
-pub const HEAD_K: usize = 50;
 struct Head {
     e: Linear,
     pos: Vec<f32>, // HEAD_K x hidden
@@ -1036,7 +1056,7 @@ impl Head {
         }))
     }
 
-    /// enc: HEAD_K x 512 right-aligned (the first HEAD_K - valid rows unused), dec: decoder output before the joiner.
+    /// enc: HEAD_K x enc_dim right-aligned (the first HEAD_K - valid rows unused), dec: decoder output before the joiner.
     fn prob(&self, enc: &[f32], valid: usize, dec: &[f32]) -> f32 {
         let k = HEAD_K;
         let valid = valid.clamp(1, k);
@@ -1151,6 +1171,8 @@ pub struct Hyp {
     pending: bool, // TDT beam: the last token is not yet in `dec` (advanced only if the hypothesis survives pruning)
 }
 
+/// The second decoder conv block (`dec_conv2`, decoder_y): a depthwise conv over `k2` positions, a gated linear unit,
+/// and a learned gate on its result added to the last position.
 struct DecConv2 {
     k2: usize,
     dw_w: Vec<f32>, // dec_dim x k2
@@ -1160,6 +1182,9 @@ struct DecConv2 {
     gate: f32,
 }
 
+/// A recognizer loaded from one .tzf file: the encoder (Zipformer2 `embed` + `stacks`, or the Zapformer `zap`), the
+/// decoder (embedding, convolution, optional LSTM and language bias), the joiner with one output block per language,
+/// and the optional TDT duration head and end-of-turn head. Read-only once loaded; sessions take their own state.
 pub struct Model {
     head: Option<Head>,
     embed: Option<Embed>,
@@ -1179,13 +1204,16 @@ pub struct Model {
     lstm: Option<Lstm>,
     dur: Option<Linear>, // TDT duration head (durations 0..n-1) on the joiner hidden; None = RNN-T
     pos_dim: usize,
+    /// `left_context`: frames of left context in the streaming encoder (50 Hz).
     pub left: usize,
+    /// `chunk`: 50 Hz frames per streaming step (a step consumes `2 * chunk` feature frames).
     pub chunk: usize,
+    /// The vocabulary: one piece per token id.
     pub pieces: Vec<String>,
     /// The languages, in the model's order (its lang_embed rows and output blocks).
     pub langs: Vec<LangInfo>,
     /// VAD speech hysteresis thresholds: speech starts above `vad_on` and ends at or below `vad_off` (TZF7: "vad_on" /
-    /// "vad_off" text settings; default 0.5 / 0.35).
+    /// "vad_off" text settings; default 0.5 / 0.35, or `vad_off` = 0.7 × `vad_on` when only `vad_on` is set).
     pub vad_on: f32,
     pub vad_off: f32,
 }
@@ -1315,6 +1343,7 @@ impl Model {
         let left = w.c("left_context", 0, 1024)?;
         let chunk = w.c("chunk", 1, 512)?;
         let context = w.c("context", 1, 16)?;
+        // arch: the text setting of TZF7 files, or the integer setting 1 (Zapformer, zapformer.rs)
         let is_zap = w.text.get("arch").map(String::as_str) == Some("zapformer") || w.cfg.get("arch") == Some(&1);
         let (embed, stacks, out_down, zap, d0, enc_dim, pos_dim) = if is_zap {
             let z = crate::zapformer::ZapEncoder::load(&mut w)?;
@@ -1333,8 +1362,11 @@ impl Model {
             let qd = g(&w, "query_head_dim", 1, 1024)?;
             let pd = g(&w, "pos_head_dim", 1, 1024)?;
             let kernel = g(&w, "cnn_module_kernel", 1, 255)?;
+            // causal depthwise taps: the current frame and kernel / 2 past ones
             let half = kernel / 2 + 1;
+            // nonlinear attention width; its input is three blocks of hid (tanh input, gate, output gate)
             let hid = 3 * dim / 4;
+            // a stack with downsampling wraps its layers in one more `.encoder` level
             let base = if ds == 1 { format!("encoder.encoders.{s}") } else { format!("encoder.encoders.{s}.encoder") };
             let mut layers: Vec<Layer> = Vec::new();
             for l in 0..nl {
@@ -1347,6 +1379,7 @@ impl Model {
                 let conv = |w: &mut Tensors, n: &str| -> R<Conv> {
                     let q = |x: &str| format!("{p}.{n}.{x}");
                     let sc = w.vec(&q("depthwise_conv.chunkwise_conv_scale"), 2 * dim * kernel)?;
+                    // the file stores the two edge-scale tables as (dim x kernel) each; kept as (kernel x dim)
                     let (l, r) = sc.split_at(dim * kernel);
                     let mut scale = transpose(l, dim, kernel);
                     scale.extend(transpose(r, dim, kernel));
@@ -1372,6 +1405,7 @@ impl Model {
                 };
                 let layer = Layer {
                     attn: AttnWeights {
+                        // output columns: queries (heads x qd), keys (heads x qd), position gates (heads x pd)
                         in_proj: w.linear(&format!("{p}.self_attn_weights.in_proj"), true, Some(2 * heads * qd + heads * pd), dim)?,
                         pos: w.linear(&format!("{p}.self_attn_weights.linear_pos"), false, Some(heads * pd), pos_dim)?,
                         heads,
@@ -1402,6 +1436,7 @@ impl Model {
                 }
                 layers.push(layer);
             }
+            // downsampling: softmax weights over the ds frames, and the bypass that mixes the upsampled output back in
             let (down, combine) = if ds == 1 {
                 (vec![], vec![])
             } else {
@@ -1429,6 +1464,7 @@ impl Model {
             }
         };
         let pw1 = w.linear("encoder_embed.convnext.pointwise_conv1", true, None, C3)?;
+            // the three convolutions are the PyTorch Sequential indices 0, 4 and 7 (activations between them)
             let embed = Embed {
                 c0: w.conv_linear("encoder_embed.conv.0", 8, 1)?,
                 c1: w.conv_linear("encoder_embed.conv.4", 32, 8)?,
@@ -1465,6 +1501,8 @@ impl Model {
             data => Emb::F32(data.f32(&dd), dec_dim),
         };
         let dec_conv2_k = if w.cfg.contains_key("dec_conv2_k") { w.c("dec_conv2_k", 0, 16)? } else { 0 };
+        // the first decoder conv's taps: all `context` tokens, or with dec_conv2 only context + 1 - k2 of them, so that
+        // k2 positions of its output remain for the second block (decoder_y)
         let k1 = if dec_conv2_k > 1 {
             let k = context.checked_sub(dec_conv2_k - 1).ok_or(SETTING)?;
             if k == 0 || dec_dim % 2 != 0 {
@@ -1555,6 +1593,7 @@ impl Model {
             return Err(SHAPE);
         }
         let lstm = if w.has("decoder.lstm.weight_ih_l0") {
+            // hidden size from bias_hh (4 gates x hidden); the two biases are summed into the input projection
             let b2 = w.vec_in("decoder.lstm.bias_hh_l0", 4, 1 << 16)?;
             let hidden = b2.len() / 4;
             if b2.len() % 4 != 0 {
@@ -1597,7 +1636,8 @@ impl Model {
         })
     }
 
-    /// Stacks + output combination: x (t x dim0) at 50 Hz -> (ceil(t / 2) x 512) at 25 Hz.
+    /// Stacks + output combination: x (t x dim0) at 50 Hz -> (ceil(t / 2) x enc_dim) at 25 Hz, where enc_dim is the
+    /// width of the widest stack.
     fn encode(&self, x: Vec<f32>, t: usize, mut states: Option<&mut [Vec<LayerState>]>, masked: &[bool]) -> (Vec<f32>, usize) {
         let mut outs: Vec<Vec<f32>> = Vec::new();
         let mut cur = x;
@@ -1645,7 +1685,8 @@ impl Model {
         r
     }
 
-    /// Full-context encoder output (frames at 25 Hz x 512) for fbank features (t x 80).
+    /// Full-context encoder output (frames at 25 Hz x enc_dim) for fbank features (t x 80), with the language vector
+    /// `lang` added to every input frame.
     pub fn encode_full(&self, feats: &[f32], t: usize, lang: usize) -> (Vec<f32>, usize) {
         if let Some(z) = &self.zap {
             return z.encode(feats, t, &self.lang_vec[lang], 0, 0);
@@ -1666,6 +1707,8 @@ impl Model {
         self.encode(e, tc, None, &[])
     }
 
+    /// The joiner's decoder projection (dim `joiner.enc.n()`) of the decoder state: decoder_y, plus the gated LSTM
+    /// output (`h`) and the language's bias when the model has them.
     fn decoder_out(&self, ctx: &[u32], h: &[f32], lang: usize) -> Vec<f32> {
         let mut y = self.decoder_y(ctx);
         if let Some(l) = &self.lstm {
@@ -1844,7 +1887,8 @@ impl Model {
         y
     }
 
-    /// Greedy RNN-T over encoder frames, continuing from `dec`.
+    /// Greedy search over encoder frames, continuing from `dec`: RNN-T (up to `max_symbols()` tokens per frame), or
+    /// TDT (`greedy_tdt`) when the model has a duration head. `frame0`: the 25 Hz frame of encoder frame 0.
     fn greedy(&self, enc: &[f32], t: usize, lang: usize, dec: &mut Decoding, frame0: u32) -> Vec<Token> {
         self.ensure_lang(dec, lang);
         if let Some(dur) = &self.dur {
@@ -1924,6 +1968,9 @@ impl Model {
         }
     }
 
+    /// TDT beam search: hypotheses wait in buckets by the encoder frame they are on. Each step scores the `beam` best
+    /// tokens times their durations; a duration 0 keeps the hypothesis on the frame (at most `TDT_MAX_SYM` rounds),
+    /// a duration d moves it to frame i + d, and one that reaches the end of the encoder output is done.
     fn beam_tdt(&self, dur: &Linear, enc: &[f32], t: usize, lang: usize, beam: usize) -> Vec<Token> {
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
@@ -2017,10 +2064,12 @@ impl Model {
         Model::best(&done)
     }
 
+    /// The beam at the start of a search: one empty hypothesis with log-probability 0.
     fn start_beam(&self, lang: usize) -> Vec<Hyp> {
         vec![Hyp { dec: Decoding::new(self, lang), logp: 0.0, toks: Vec::new(), pending: false }]
     }
 
+    /// The tokens of the most probable hypothesis (total log-probability, no length normalization).
     fn best(hyps: &[Hyp]) -> Vec<Token> {
         hyps.iter().max_by(|a, b| a.logp.total_cmp(&b.logp)).map(|h| h.toks.clone()).unwrap_or_default()
     }
@@ -2078,7 +2127,8 @@ impl Model {
         }
     }
 
-    /// The full-context encoder output of `audio` (frames at 25 Hz x 512, their count); None if it is too short.
+    /// The full-context encoder output of `audio` (frames at 25 Hz x enc_dim, their count); None if it has fewer than
+    /// 16 feature frames (about 160 ms).
     pub fn encode_audio(&self, audio: &[f32], lang: usize) -> Option<(Vec<f32>, usize)> {
         let t = Fbank::num_frames(audio.len());
         if t < 16 {
@@ -2148,17 +2198,20 @@ impl Model {
         (toks, p)
     }
 
+    /// Whether the file has the end-of-turn head (`head_on` then returns its probability).
     pub fn has_head(&self) -> bool {
         self.head.is_some()
     }
 
+    /// A live recognizer for language index `lang` (see `lang_index`), with its own state.
     pub fn stream(&self, lang: usize) -> Stream<'_> {
         Stream::new(self, lang)
     }
 
 }
 
-/// Decoder context (last `context` tokens) and its projected output.
+/// Decoder state of one hypothesis or stream: the token history (it starts with `context` blanks; `decoder_y` reads
+/// the last `context` of it) and the joiner's decoder projection of that state (`out`).
 #[derive(Clone)]
 pub struct Decoding {
     ctx: Vec<u32>,
@@ -2171,6 +2224,7 @@ pub struct Decoding {
 }
 
 impl Decoding {
+    /// The start state for `lang`: blank history, and the LSTM (if any) already stepped on the blank.
     fn new(m: &Model, lang: usize) -> Decoding {
         let ctx = vec![0; m.context];
         let n = m.lstm.as_ref().map_or(0, |l| l.hidden);
@@ -2185,8 +2239,10 @@ impl Decoding {
 
 // ---------------------------------------------------------------------------------------------- streaming
 
-/// Feature frames per chunk window and per step: 2 * chunk + 13 (7 for the convolutions, 6 for ConvNeXt), and
-/// 2 * chunk.
+/// A live recognizer for one language: `accept` takes 16 kHz audio and returns the tokens of the chunks it completed.
+/// With `c` = the model's `chunk`, a step consumes `2c` fbank frames (10 ms each: `c` × 20 ms of audio) and the
+/// encoder sees a window of `2c + 13` fbank frames, the last 13 of which are again the start of the next window. Each
+/// step gives `c` frames at 50 Hz and `c / 2` output frames at 25 Hz (40 ms each).
 pub struct Stream<'m> {
     m: &'m Model,
     lang: usize,
@@ -2249,6 +2305,8 @@ impl<'m> Stream<'m> {
         }
     }
 
+    /// Feature frames the encoder sees per step: 2 * chunk + 13 (the 13 extra frames are the context of the three
+    /// convolutions, 7, and of the ConvNeXt block, 6).
     pub fn window(&self) -> usize {
         2 * self.m.chunk + 13
     }
@@ -2257,6 +2315,7 @@ impl<'m> Stream<'m> {
     pub fn accept(&mut self, x: &[f32]) -> Vec<Token> {
         self.audio.extend_from_slice(x);
         let n = self.audio0 + self.audio.len();
+        // after `finish` the frames that are not complete yet are computed too (their window is zero padded)
         let ready = if self.finished { Fbank::num_frames(n) } else { Fbank::num_ready(n) };
         if ready > self.nfeat {
             let f = self.fb.frames_at(&self.audio, self.audio0, self.nfeat, ready);
@@ -2277,6 +2336,7 @@ impl<'m> Stream<'m> {
             self.feats.drain(..(f0 - self.feat0) * BINS);
             self.feat0 = f0;
         }
+        // the next feature frame (index nfeat) covers samples [160 nfeat - 120, 160 nfeat + 280)
         let a0 = (self.nfeat * 160).saturating_sub(120).max(self.audio0);
         if self.nfeat > 0 && a0 > self.audio0 {
             self.audio.drain(..a0 - self.audio0);
@@ -2285,7 +2345,8 @@ impl<'m> Stream<'m> {
         out
     }
 
-    /// End of input: pad with silence so the last audio goes through (like sherpa-onnx's tail padding).
+    /// End of input: pad with silence (at least 1 s, and a full window) so the last audio goes through, as sherpa-onnx's
+    /// tail padding does; returns the remaining tokens.
     pub fn finish(&mut self) -> Vec<Token> {
         let pad = vec![0.0; (self.window() * 160).max(16000)];
         let mut out = self.accept(&pad);
@@ -2294,6 +2355,9 @@ impl<'m> Stream<'m> {
         out
     }
 
+    /// One step: encode the window `feats` (`window()` fbank frames), keep the `chunk` new 50 Hz frames and decode
+    /// them greedily. Zipformer2 keeps its attention, nonlinear-attention and convolution state in `states`; Zapformer
+    /// re-encodes a sliding window of fbank frames (`zap_feats`).
     fn chunk(&mut self, feats: &[f32]) -> Vec<Token> {
         let m = self.m;
         let win = self.window();
@@ -2334,13 +2398,15 @@ impl<'m> Stream<'m> {
         let mut rows = core::mem::take(&mut self.embed_cache);
         rows.extend_from_slice(&x);
         let t = tc - 3; // = chunk
-        // cache (3 rows) + 35 new rows: the 7x7 time context comes from the window itself (13 frames overlap)
+        // cache (the previous step's last 3 rows) + this window's tc = chunk + 3 rows; ConvNeXt's 3 rows of time context
+        // on each side come from these, so it returns `chunk` rows
         let y = emb.convnext(&rows, tc + 3);
         self.embed_cache = rows[t * row..(t + 3) * row].to_vec();
         let mut e = emb.finish(&y, t);
         let lv = &m.lang_vec[self.lang];
         e.chunks_exact_mut(lv.len()).for_each(|r| add(r, lv));
         let left = m.left;
+        // left-context slots that precede the first 50 Hz frame of audio are masked out of attention
         let masked: Vec<bool> = (0..left).map(|j| j + self.processed < left).collect();
         self.processed += t;
         let (enc, te) = m.encode(e, t, Some(&mut self.states), &masked);

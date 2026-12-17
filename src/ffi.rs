@@ -1,5 +1,5 @@
-//! C ABI (include/tinyasr.h). Results are JSON text owned by the object they came from, valid until the next call
-//! on it.
+//! C ABI (include/tinyasr.h). Compiled only with the `c-api` feature (lib.rs). Event and word results are JSON text
+//! owned by the object they came from, valid until the next call on it; language codes are owned by the models.
 #![allow(unsafe_code)]
 
 use alloc::boxed::Box;
@@ -10,18 +10,22 @@ use core::ffi::{c_char, CStr};
 
 use crate::{Event, Files, Models, Options, Session, Transcription, Word};
 
+/// The C handle of a live session: the models it reads (`m`, the caller keeps them alive), the session, and the buffer
+/// holding its last JSON result (`out`, which the pointer returned by `push` / `finish` points into).
 pub struct CSession {
     m: &'static Models,
     s: Session<'static>,
     out: Vec<u8>,
 }
 
+/// The C handle of a recorded file: as [`CSession`], with the file's transcription in place of the session.
 pub struct CFile {
     m: &'static Models,
     f: Transcription<'static>,
     out: Vec<u8>,
 }
 
+/// The `n` bytes at `p` as a slice; None if `p` is null.
 /// # Safety: p is null or points to n bytes.
 unsafe fn bytes<'a>(p: *const u8, n: usize) -> Option<&'a [u8]> {
     if p.is_null() { None } else { Some(unsafe { core::slice::from_raw_parts(p, n) }) }
@@ -42,17 +46,21 @@ unsafe fn text<'a>(p: *const c_char) -> &'a str {
     unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
 }
 
-/// A comma-separated list of language codes ("en,ru"); null or empty: all.
+/// A comma-separated list of language codes ("en,ru"); null or empty: all. Codes are trimmed; codes the model
+/// lacks are dropped later, by the session or file.
 /// # Safety: p is null or a NUL-terminated string.
 unsafe fn langs<'a>(p: *const c_char) -> Vec<&'a str> {
     unsafe { text(p) }.split(',').map(str::trim).filter(|c| !c.is_empty()).collect()
 }
 
-/// The model's NUL-terminated copy of a language code (lives as long as the models).
+/// The model's own NUL-terminated copy of a language code (matched ignoring ASCII case), or null if the model has no
+/// such language. It lives as long as the models, so C callers may keep it.
 fn lang_str(m: &Models, code: &str) -> *const c_char {
     m.asr.langs.iter().find(|l| l.code.eq_ignore_ascii_case(code)).map_or(core::ptr::null(), |l| l.code0.as_ptr() as *const c_char)
 }
 
+/// Replace the contents of `out` with `s` plus a NUL byte and return a pointer to them. The pointer is valid until
+/// `out` is written again, i.e. the next result of the same object.
 fn put(out: &mut Vec<u8>, s: &str) -> *const c_char {
     out.clear();
     out.extend_from_slice(s.as_bytes());
@@ -60,6 +68,8 @@ fn put(out: &mut Vec<u8>, s: &str) -> *const c_char {
     out.as_ptr() as *const c_char
 }
 
+/// Append `s` to `o` as a quoted JSON string: `"` and `\` are escaped, newlines become `\n`, other control characters
+/// `\u00XX`; everything else (non-ASCII included) is copied as UTF-8.
 fn esc(s: &str, o: &mut String) {
     o.push('"');
     for c in s.chars() {
@@ -74,6 +84,8 @@ fn esc(s: &str, o: &mut String) {
     o.push('"');
 }
 
+/// Append `ws` as a JSON array of {"text", "start", "end"} (times in seconds, printed to 0.01 s), with "join": true
+/// only on words that have it.
 fn words(ws: &[Word], o: &mut String) {
     o.push('[');
     for (i, w) in ws.iter().enumerate() {
@@ -171,7 +183,8 @@ pub unsafe extern "C" fn tinyasr_load(
 }
 
 /// Bind an optional `tinypar` paragraph / line-break model (.tpar, uncompressed, copied).
-/// Pass null (or len 0) to disable paragraphing. Returns 1 on success, 0 on failure (reason in `err`).
+/// Pass null (or len 0) to disable paragraphing. Returns 1 on success, 0 on failure (reason in `err`). Must not be
+/// called while a session or file of `m` is running.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_set_para(
     m: *mut Models,
@@ -211,7 +224,8 @@ pub unsafe extern "C" fn tinyasr_free(m: *mut Models) {
     }
 }
 
-/// Run the bigger steps on up to `threads` threads (0, 1: only the calling one). See `Models::set_threads`.
+/// Run the bigger steps on up to `threads` threads (0, 1: only the calling one). See `Models::set_threads`. Does nothing
+/// in builds without the `std` feature.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_set_threads(m: *mut Models, threads: u32) {
     // SAFETY: m is null or came from tinyasr_load, and no session or file uses it at the moment.
@@ -247,6 +261,7 @@ impl User {
 }
 
 /// Run the bigger steps through the host's parallel-for (`threads`: how many it runs at once); NULL: one thread.
+/// Does nothing in builds without the `std` feature.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_set_parallel_for(m: *mut Models, f: Option<ParallelFor>, user: *mut core::ffi::c_void, threads: u32) {
     // SAFETY: m is null or came from tinyasr_load, and no session or file uses it at the moment.
@@ -272,14 +287,14 @@ pub unsafe extern "C" fn tinyasr_set_parallel_for(m: *mut Models, f: Option<Para
     let _ = (m, f, user, threads);
 }
 
-/// Streaming chunk of the recognizer (ms).
+/// Streaming step of the recognizer in ms: the model's `chunk` setting x 20; 0 for null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_chunk_ms(m: *const Models) -> u32 {
     // SAFETY: m is null or came from tinyasr_load.
     unsafe { m.as_ref() }.map_or(0, |m| m.chunk_ms())
 }
 
-/// How many languages the model has.
+/// How many languages the model has (0 for null).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_lang_count(m: *const Models) -> u32 {
     // SAFETY: m is null or came from tinyasr_load.
@@ -294,8 +309,9 @@ pub unsafe extern "C" fn tinyasr_lang(m: *const Models, i: u32) -> *const c_char
 }
 
 /// A live session. `langs`: the languages to recognize in, comma-separated ("en,ru"; null or "": all). One fixes the
-/// language; with several the recognizer picks among them, starting from `start_lang` (may be null). `clock`: a monotonic clock in seconds, or null (re-decode time is then estimated).
+/// language; with several the recognizer picks among them, starting from `start_lang` (may be null). `clock`: a monotonic clock in seconds, or null (std builds then time the re-decodes with their own timer; other builds estimate the time from the audio length).
 /// `beam`: beam width of the full-context passes (0: the default, 4; 1: greedy). `low_cpu`: non-zero to save CPU on low/mid-range devices.
+/// Returns null if `m` is null; `m` must outlive the session.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_new(
     m: *const Models,
@@ -323,7 +339,8 @@ pub unsafe extern "C" fn tinyasr_session_new(
     Box::into_raw(Box::new(CSession { m, s, out: Vec::new() }))
 }
 
-/// Feed n samples (16 kHz); returns the events (JSON array).
+/// Feed n samples (16 kHz); returns the events (JSON array, see `events_json`), or null for a null session. The pointer
+/// is valid until the next call on the session.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_push(s: *mut CSession, pcm: *const f32, n: usize) -> *const c_char {
     // SAFETY: s is null or came from tinyasr_session_new; pcm is null or points to n floats.
@@ -334,7 +351,7 @@ pub unsafe extern "C" fn tinyasr_session_push(s: *mut CSession, pcm: *const f32,
     put(&mut s.out, &e)
 }
 
-/// End of audio: the last events (everything final).
+/// End of audio: the last events (everything final). Later calls to `push` return an empty array.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_finish(s: *mut CSession) -> *const c_char {
     // SAFETY: s is null or came from tinyasr_session_new.
@@ -352,6 +369,7 @@ pub unsafe extern "C" fn tinyasr_session_lang(s: *const CSession) -> *const c_ch
     unsafe { s.as_ref() }.map_or(core::ptr::null(), |s| lang_str(s.m, s.s.lang()))
 }
 
+/// Free a session (null is ignored). Its last result pointer becomes invalid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_session_free(s: *mut CSession) {
     if !s.is_null() {
@@ -360,10 +378,11 @@ pub unsafe extern "C" fn tinyasr_session_free(s: *mut CSession) {
     }
 }
 
-/// A recorded file (n samples, 16 kHz, copied): VAD runs here. `langs` and `beam` as for sessions.
+/// A recorded file (n samples, 16 kHz, copied). VAD does not run here: it runs as `tinyasr_file_next` needs each piece.
+/// `langs` and `beam` as for sessions. Returns null if `m` is null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_new(m: *const Models, pcm: *const f32, n: usize, lang_list: *const c_char, beam: u32) -> *mut CFile {
-    // SAFETY: m is null or came from tinyasr_load and outlives the file; pcm is null or points to n floats; lang is
+    // SAFETY: m is null or came from tinyasr_load and outlives the file; pcm is null or points to n floats; lang_list is
     // null or a C string.
     let Some(m): Option<&'static Models> = (unsafe { m.as_ref() }) else {
         return core::ptr::null_mut();
@@ -374,13 +393,14 @@ pub unsafe extern "C" fn tinyasr_file_new(m: *const Models, pcm: *const f32, n: 
     Box::into_raw(Box::new(CFile { m, f, out: Vec::new() }))
 }
 
+/// The file's language code: that of the last piece decoded, with several languages (null for null).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_lang(f: *const CFile) -> *const c_char {
     // SAFETY: f is null or came from tinyasr_file_new.
     unsafe { f.as_ref() }.map_or(core::ptr::null(), |f| lang_str(f.m, f.f.lang()))
 }
 
-/// The next piece's final words (JSON array of {"text", "start", "end"}), or null when the file is done.
+/// The next piece's final words (JSON array of {"text", "start", "end"}), or null when the file is done (or `f` is null).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_next(f: *mut CFile) -> *const c_char {
     // SAFETY: f is null or came from tinyasr_file_new.
@@ -397,7 +417,7 @@ pub unsafe extern "C" fn tinyasr_file_next(f: *mut CFile) -> *const c_char {
     }
 }
 
-/// How far the file is recognized (0..1); -1 for null.
+/// How far the file is recognized (0..1; the start of the next piece over the duration, 1 for an empty file); -1 for null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_progress(f: *const CFile) -> f32 {
     // SAFETY: f is null or came from tinyasr_file_new.
@@ -408,6 +428,7 @@ pub unsafe extern "C" fn tinyasr_file_progress(f: *const CFile) -> f32 {
     if f.duration() > 0.0 { (f.position() / f.duration()).min(1.0) } else { 1.0 }
 }
 
+/// Free a file (null is ignored). Its last result pointer becomes invalid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_free(f: *mut CFile) {
     if !f.is_null() {

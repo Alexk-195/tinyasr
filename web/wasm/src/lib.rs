@@ -1,18 +1,21 @@
-//! tinyasr for the browser: the C API of the crate (tinyasr_load, tinyasr_session_*, tinyasr_file_*) plus buffers that
-//! JavaScript can fill (audio, model bytes, NUL-terminated strings).
+//! tinyasr for the browser: the C API of the crate (tinyasr_load, tinyasr_session_*, tinyasr_file_*, and the tinylid_*
+//! language ID functions) plus buffers that JavaScript can fill (audio, model bytes, NUL-terminated strings).
 #![allow(unsafe_code)]
 
+/// The parent tinyasr crate, a dependency of this cdylib; its `#[no_mangle]` C API (src/ffi.rs) is what the page uses.
 pub use tinyasr;
 
-/// n bytes, 16-byte aligned (f32 audio and model files fit).
+/// n bytes, 16-byte aligned (f32 audio and model files fit). Returns null if the allocation fails. Free with
+/// tinyasr_dealloc and the same n.
 #[unsafe(no_mangle)]
 pub extern "C" fn tinyasr_alloc(n: usize) -> *mut u8 {
+    // A zero-size layout is invalid for std::alloc, so a request for 0 bytes gets 1 (dealloc does the same).
     let l = core::alloc::Layout::from_size_align(n.max(1), 16).unwrap();
     // SAFETY: the layout has a nonzero size.
     unsafe { std::alloc::alloc(l) }
 }
 
-/// # Safety: p came from tinyasr_alloc(n).
+/// # Safety: p came from tinyasr_alloc(n), with the same n, and is not used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_dealloc(p: *mut u8, n: usize) {
     let l = core::alloc::Layout::from_size_align(n.max(1), 16).unwrap();
@@ -25,6 +28,7 @@ unsafe extern "C" {
     fn now() -> f64;
 }
 
+/// The clock handed to the C API: forwards to the page's `now` import.
 extern "C" fn clock() -> f64 {
     // SAFETY: a plain JavaScript function without arguments.
     unsafe { now() }
@@ -53,6 +57,7 @@ mod threads {
         fn parallel_for(n: usize, task: usize, ctx: *mut c_void);
     }
 
+    /// The tinyasr_parallel_for callback: passes the step to the page's parallel_for (the user pointer is unused).
     unsafe extern "C" fn host(_user: *mut c_void, n: usize, task: Task, ctx: *mut c_void) {
         // SAFETY: the page runs every task and returns only when all are done, while ctx is alive.
         unsafe { parallel_for(n, task as usize, ctx) }
@@ -64,7 +69,8 @@ mod threads {
         host
     }
 
-    /// A worker's share of a step: task(ctx, i) (task, ctx: as parallel_for got them).
+    /// One index of a step, run by the page on a helper worker or on the calling thread: task(ctx, i) (task, ctx: as
+    /// parallel_for got them; task is a table index, turned back into a function pointer here).
     ///
     /// # Safety
     /// task and ctx came from a parallel_for that has not returned yet.

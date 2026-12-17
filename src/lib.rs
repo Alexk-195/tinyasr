@@ -2,7 +2,7 @@
 //!
 //! Two ways to recognize:
 //!
-//! - [`Session`]: live audio. A streaming pass (Zipformer2 transducer) gives text as you speak; the open
+//! - [`Session`]: live audio. A streaming pass (transducer, Zipformer2 or Zapformer encoder) gives text as you speak; the open
 //!   sentence is re-decoded with full context at pauses; Silero VAD tells speech from silence, and the model's
 //!   end-of-turn head whether the speaker has finished, which ends the sentence and makes its words final. Language:
 //!   one of the languages the host allows (see [`Session::new`]).
@@ -80,8 +80,8 @@ pub fn version() -> u32 {
 /// The languages a recognition may use, as the host allows them (codes, any case: BCP 47 tags are case-insensitive;
 /// places among the model's): one fixes it;
 /// with several the recognizer picks (every full-context pass runs in each of them and keeps the transcript it is most
-/// sure of: that many times the cost of those passes). Only the model's own count; none of them (or empty): all of
-/// the model's.
+/// sure of: that many times the cost of those passes). Codes the model does not have are ignored; if none is left (or the
+/// list is empty), all of the model's languages.
 fn allowed(m: &Models, langs: &[&str]) -> Vec<usize> {
     let l: Vec<usize> = (0..m.asr.langs.len()).filter(|&k| langs.iter().any(|c| c.eq_ignore_ascii_case(&m.asr.langs[k].code))).collect();
     if l.is_empty() { (0..m.asr.langs.len()).collect() } else { l }
@@ -116,7 +116,7 @@ pub enum Event {
 /// The model files, as bytes.
 pub struct Files<'a> {
     /// The recognizer (.tzf, uncompressed). If it has no end-of-turn head (`eou_head.*`, v5.6 on), a sentence ends
-    /// only after 1.6 s of silence.
+    /// after 1.6 s of silence (with the head: at its end-of-turn, or after 3 s of silence).
     pub asr: &'a [u8],
     /// silero_vad.onnx (v5 or v6).
     pub vad: &'a [u8],
@@ -126,12 +126,16 @@ pub struct Files<'a> {
 pub struct Models {
     asr: model::Model,
     vad: Vad,
+    /// The optional paragraph / line-break model (set by [`Models::set_para`]).
     pub(crate) para: Option<tinypar::TinyPar>,
+    /// How the bigger steps are split across threads (set by `set_threads` / `set_parallel_for`); None: one thread.
     #[cfg(feature = "std")]
     exec: Option<alloc::sync::Arc<par::Exec>>,
 }
 
 impl Models {
+    /// Parses the recognizer and the VAD from their bytes (no paragraph model yet: see [`Models::set_para`]). The error
+    /// is a fixed message saying what was wrong with a file.
     pub fn load(f: Files) -> Result<Models, &'static str> {
         Ok(Models {
             asr: crate::model::Model::from_bytes(f.asr)?,
@@ -142,7 +146,8 @@ impl Models {
         })
     }
 
-    /// Bind an optional `tinypar` paragraph / line-break model (`.tpar`, uncompressed). `None` disables paragraphing.
+    /// Bind an optional `tinypar` paragraph / line-break model (`.tpar`, uncompressed). `None` (or empty bytes) disables
+    /// paragraphing.
     pub fn set_para(&mut self, para: Option<&[u8]>) -> Result<(), &'static str> {
         self.para = match para {
             Some(bytes) if !bytes.is_empty() => Some(tinypar::TinyPar::from_bytes(bytes)?),
@@ -187,13 +192,14 @@ impl Models {
         &self.asr.langs[k].code
     }
 
-    /// Streaming chunk of the recognizer (ms).
+    /// Streaming chunk of the recognizer (ms): `chunk` units of 20 ms (320 for `chunk` 16, 640 for 32).
     pub fn chunk_ms(&self) -> u32 {
         (self.asr.chunk * 20) as u32
     }
 
-    /// The full-context pass in the one of `langs` the model is most sure of (mean token log-probability): (tokens,
-    /// that language; None if it wrote nothing). `serial_dec`: as `model::Model::full`.
+    /// The full-context pass in the one of `langs` the model is most sure of (mean token log-probability; an empty
+    /// pass scores lowest): (tokens, that language; None if it wrote nothing). With one language the language is always
+    /// given, even for an empty result. `serial_dec`: as `model::Model::full`.
     fn full(&self, x: &[f32], langs: &[usize], beam: usize, serial_dec: bool) -> (Vec<crate::model::Token>, Option<usize>) {
         if let [l] = langs {
             return (self.asr.full(x, *l, beam, serial_dec), Some(*l));
@@ -226,12 +232,14 @@ pub struct Options {
     /// A monotonic clock (s). Re-decodes are spaced by how long they took, to keep them under ~1/3 of real time on a
     /// slow device; without a clock their time is estimated as `decode_rtf` x the audio.
     pub clock: Option<Box<dyn Fn() -> f64>>,
+    /// Estimated decode time per second of audio (real-time factor), used when there is no `clock`. Default 0.1.
     pub decode_rtf: f32,
     /// Beam width of the full-context pass (re-decodes of the open sentence); 1: greedy (fastest). Streaming text is
     /// always greedy.
     pub beam: usize,
     /// Save CPU in live sessions (for low/mid-range devices): run the end-of-turn head once per pause on a shorter
-    /// window, count its time against the re-decode budget, and space out periodic re-decodes.
+    /// window, count its time against the re-decode budget, space out periodic re-decodes (to about 1/4 of real time,
+    /// not 1/3), and make mid-sentence re-decodes greedy.
     pub low_cpu: bool,
 }
 

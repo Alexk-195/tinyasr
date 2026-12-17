@@ -21,10 +21,12 @@ use crate::text::{W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, s
 use crate::vad::{CHUNK, VadState};
 use crate::{Event, Models, Options, Word, allowed};
 
+/// Sample rate (Hz) of all audio here.
 pub(crate) const SR: i64 = 16000;
-/// 40 ms frames: the unit of all cuts and of the VAD flags.
+/// 40 ms frames (640 samples): the unit of all cuts and of the VAD flags.
 pub(crate) const FR: i64 = 640;
-/// Left context of every re-decode.
+/// Largest left context of a re-decode (4 s): the buffer keeps this much before the open region. A re-decode uses
+/// less after a sentence end (`freeze`: 0 after an end of utterance, 1 s after a dot).
 const CTX: i64 = 4 * SR;
 /// Frames of quiet that count as a pause (0.32 s).
 const PAUSE: i64 = 8;
@@ -41,6 +43,9 @@ pub(crate) const CAP: i64 = 20 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
 pub(crate) const TAIL: usize = 12800;
 
+/// A live recognition session over one audio stream. Feed 16 kHz audio with [`Session::push`] and read the returned
+/// [`Event`]s (committed sentences, the open partial, language switches, end-of-turn scores); [`Session::finish`]
+/// ends it. Holds the streaming decoder, the kept audio and the words not yet frozen.
 pub struct Session<'m> {
     m: &'m Models,
     opt: Options,
@@ -49,7 +54,7 @@ pub struct Session<'m> {
     langs: Vec<usize>, // places among the model's languages
     lang: usize,
     stream: crate::model::Stream<'m>,
-    h0: i64,
+    h0: i64,           // sample where the current stream starts (its tokens' times are relative to it)
     stoks: Vec<Token>,
     pending: Vec<f32>, // input not making a whole frame yet
     aud: Vec<f32>,     // kept audio, whole frames
@@ -57,22 +62,22 @@ pub struct Session<'m> {
     last_end: f64,     // end of the last committed word (s)
     aud0: i64,         // sample of aud[0]
     pos: i64,          // samples received (whole frames)
-    open0: i64,
+    open0: i64,        // sample where the open region starts (after the last frozen sentence)
     open: Vec<W>,
-    full_at: i64,
-    full_dirty: bool,
-    quiet: i64,
+    full_at: i64,      // samples heard by the last re-decode
+    full_dirty: bool,  // new speech or stream words since the last re-decode
+    quiet: i64,        // frames of silence since the last voiced frame
     vbuf: Vec<f32>,
     vst: VadState,
     v_on: bool,
-    spoke: bool,
-    eou: bool,
-    turn0: i64,
-    gap: f64,
-    ctx_len: i64,
-    ended: bool,
+    spoke: bool,       // speech since the last sentence end
+    eou: bool,         // the end-of-turn head said "finished" at 0.24 s of this pause
+    turn0: i64,        // sample where the current turn (since the last sentence end) starts
+    gap: f64,          // samples of audio to wait after a re-decode before the next one
+    ctx_len: i64,      // left context of the next re-decode (see `freeze`)
+    ended: bool,       // the last frozen sentence ended (the next word is capitalized)
     ntok: usize,
-    dec_len: i64,
+    dec_len: i64,      // samples of the last re-decode's input (without the trailing silence)
     last_shown: String,
     finished: bool,
     ev: Vec<Event>,
@@ -187,6 +192,7 @@ impl<'m> Session<'m> {
         self.display();
         if let Some(ref para) = self.m.para {
             let pieces = core::mem::take(&mut self.committed);
+            // paragraphs only for at least two pieces (sentences) and 300 characters of text (`MIN_PARA_CHARS`)
             let total_chars: usize = pieces.iter().map(|ws| crate::tinypar::ParaState::split_texts(ws).iter().map(|s| s.chars().count()).sum::<usize>()).sum();
             if pieces.len() >= 2 && total_chars >= crate::tinypar::MIN_PARA_CHARS {
                 let formatted = para.format_all(pieces, self.m.code(self.lang));
@@ -196,6 +202,7 @@ impl<'m> Session<'m> {
         core::mem::take(&mut self.ev)
     }
 
+    /// Seconds on the caller's clock (`Options::clock`), or on `std::time` when built with std; None without either.
     fn now(&self) -> Option<f64> {
         if let Some(c) = &self.opt.clock {
             return Some(c());
@@ -217,6 +224,7 @@ impl<'m> Session<'m> {
         ws.into_iter().zip(sp).map(|(w, (start, end))| Word { text: show_quotes(w.w, &self.m.asr.langs[self.lang]), start, end, join: w.join }).collect()
     }
 
+    /// The streaming pass's words so far, timed in seconds from the stream's start `h0`.
     fn stream_words(&self) -> Vec<W> {
         words(&self.m.asr.pieces, &self.stoks, self.h0 as f64 / SR as f64)
     }
@@ -320,6 +328,7 @@ impl<'m> Session<'m> {
         if let Some(w) = if tail.is_empty() { open.last_mut() } else { tail.last_mut() }.filter(|w| self.unfinished && open_end(&w.text, lang)) {
             w.text = close(&w.text, false, lang);
         }
+        // the key of what is on screen: skip the event when nothing changed (the language code is part of it)
         let mut key = String::new();
         for w in open.iter().chain([Word { text: "\0".into(), start: 0.0, end: 0.0, join: false }].iter()).chain(&tail) {
             key.push_str(&w.text);
@@ -332,11 +341,14 @@ impl<'m> Session<'m> {
         }
     }
 
+    /// Re-decode the open region with full context (the whole frames from `open0 - ctx_len` on, compressed by
+    /// `compress`) and replace the open words with the result. `final_pass` selects `opt.beam` even in low_cpu mode.
     fn redecode(&mut self, final_pass: bool) {
         // left context, by how the last sentence was cut: none after an end of utterance, 1 s after a dot inside a
         // re-decode, 4 s after a forced cut mid-sentence
         let a = self.aud0.max(self.open0 - self.ctx_len) / FR;
         let b = self.pos / FR; // frames (cuts and the buffer are frame aligned)
+        // nothing to do until 0.2 s of audio has come since the open region started
         if b * FR - self.open0 < SR / 5 {
             return;
         }
@@ -365,6 +377,7 @@ impl<'m> Session<'m> {
         };
         if !self.skip_stream && x.len() >= SR as usize {
             let rtf = secs / (x.len() as f64 / SR as f64);
+            // a re-decode slower than 0.45 of real time: no room for the streaming pass as well, drop it
             if rtf > 0.45 {
                 self.skip_stream = true;
                 self.stoks.clear();
@@ -377,6 +390,7 @@ impl<'m> Session<'m> {
         let all = words(&self.m.asr.pieces, &tk, 0.0);
         let prev = core::mem::take(&mut self.open);
         // the left context's own words are dropped
+        // (20 ms of slack: a word starting just before the cut still counts as open)
         let o0 = self.open0 as f64 / SR as f64 - 0.02;
         let mut open: Vec<W> = all.into_iter().filter(|w| w.t >= o0).collect();
         // a re-decode never takes words away: if it wrote fewer words than the last one, the earlier words before its
@@ -387,6 +401,7 @@ impl<'m> Session<'m> {
             keep.extend(open);
             open = keep;
         }
+        // the sentence ends this re-decode wrote; `commit` freezes one only if the previous re-decode wrote it too
         let ends = open.iter().filter(|w| is_end(&w.w, &self.m.asr.langs[self.lang])).map(|w| (w.te, norm(&w.w))).collect();
         self.prev_ends = core::mem::replace(&mut self.open_ends, ends);
         self.open = open;
@@ -424,6 +439,8 @@ impl<'m> Session<'m> {
         self.trim();
     }
 
+    /// Freeze what is ready: with `all`, everything; otherwise a sentence end (checked as described below) or, when the
+    /// re-decoded audio is longer than `CAP`, the longest pause between words.
     fn commit(&mut self, all: bool) {
         let ws = &self.open;
         if all {
@@ -461,6 +478,7 @@ impl<'m> Session<'m> {
         }
         let o0 = self.open0 as f64 / SR as f64;
         let after = self.open.last().map_or(o0, |w| w.te + 0.04);
+        // stream words up to 0.5 s after the pause began (the stream runs ahead of the re-decode's last word)
         let lim = p0 as f64 / SR as f64 + 0.5;
         let extra: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0 && w.t < lim).collect();
         self.open.extend(extra);
@@ -483,6 +501,7 @@ impl<'m> Session<'m> {
         if self.open.last().is_none_or(|w| !open_end(&w.w, lang)) {
             return;
         }
+        // the head sees the turn so far, at most the last 30 s (10 s in low_cpu), padded with silence to PAD
         let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
         let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
         let mut turn = self.audio(from, self.pos).to_vec();
@@ -633,7 +652,7 @@ pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
     (x, keep.into_iter().map(|k| a + k as i64).collect())
 }
 
-/// Index j of the longest gap between word j and j + 1.
+/// Index j of the longest gap between word j and j + 1 (the first one on a tie); None if no gap is positive.
 pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
     let mut best = None;
     let mut g = 0.0;

@@ -20,6 +20,7 @@ pub fn block_rows(rows: usize, max: usize) -> usize {
     if t < 2 {
         return max;
     }
+    // `clamp` panics if max < 16: callers pass cache-block sizes of 16 or more
     rows.div_ceil(4 * t).div_ceil(8).saturating_mul(8).clamp(16, max)
 }
 
@@ -29,21 +30,23 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
 
-    /// A thread waiting for the next step (or for the others to finish one) spins a while, then sleeps.
-    ///
-    /// x86-64: as long as waking from sleep takes there, measured as the pool runs (`Shared::wake_ns`): if the step
-    /// comes within that, spinning was the cheaper wait; if not, it cost at most one wake-up more than sleeping at once
-    /// would have (spin-then-block, 2-competitive). On a desktop CPU (64-core Zen 5, 4 threads) that is the same
-    /// speed as a long spin (file pass +2.5%, live latency the same) for a quarter less CPU time.
-    ///
-    /// Elsewhere (phones) the same when every core the threads may run on shares one clock (Linux, Android: one
-    /// cpufreq policy, as when pinned to the big cores of a phone): a Snapdragon 8 Elite, 2 threads on its 2 prime
-    /// cores, live: 14-17% fewer cycles, words as soon. Else a fixed spin of `SPIN` checks (~tens of us): a core that
-    /// sleeps between steps lets its own clock drop (frequency scaling), and the steps it takes next run slower; there
-    /// (4 threads over prime and performance cores) the wake-up-time spin made a file pass 40-60% slower and live words
-    /// 25-60 ms later; waiting in `wfe` instead of spinning made them later too, and used no less battery.
+    // A thread waiting for the next step (or for the others to finish one) spins a while, then sleeps.
+    //
+    // x86-64: as long as waking from sleep takes there, measured as the pool runs (`Shared::wake_ns`): if the step
+    // comes within that, spinning was the cheaper wait; if not, it cost at most one wake-up more than sleeping at once
+    // would have (spin-then-block, 2-competitive). On a desktop CPU (64-core Zen 5, 4 threads) that is the same
+    // speed as a long spin (file pass +2.5%, live latency the same) for a quarter less CPU time.
+    //
+    // Elsewhere (phones) the same when every core the threads may run on shares one clock (Linux, Android: one
+    // cpufreq policy, as when pinned to the big cores of a phone): a Snapdragon 8 Elite, 2 threads on its 2 prime
+    // cores, live: 14-17% fewer cycles, words as soon. Else a fixed spin of `SPIN` checks (~tens of us): a core that
+    // sleeps between steps lets its own clock drop (frequency scaling), and the steps it takes next run slower; there
+    // (4 threads over prime and performance cores) the wake-up-time spin made a file pass 40-60% slower and live words
+    // 25-60 ms later; waiting in `wfe` instead of spinning made them later too, and used no less battery.
+
     /// The first estimate of the wake-up time (ns), before any is measured.
     const WAKE0: u64 = 20_000;
+    /// Spin checks for a wait that does not time itself (`spin_for` with `timed` false), on phones.
     const SPIN: u32 = 20_000;
 
     /// Spins until done() (timed: for about ns, else `SPIN` checks); whether it is done.
@@ -121,7 +124,8 @@ mod imp {
     /// finished.
     pub type ParallelFor = Box<dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync>;
 
-    /// How tasks run.
+    /// How tasks run: on the built-in `Pool`, or through the host's parallel-for with the number of threads it runs
+    /// at once. Shared (`Arc`) by the models that use it.
     pub enum Exec {
         Pool(Pool),
         Host(ParallelFor, usize),
@@ -227,7 +231,8 @@ mod imp {
         // copies of `State::epoch` and `State::active` to spin on (the lock decides)
         epoch: AtomicU64,
         active: AtomicUsize,
-        // when the current job was handed out (ns since t0), and the mean time a sleeping worker took to start on one
+        // t0: the reference instant. posted: when the current job was handed out (ns since t0). wake_ns: a moving
+        // average (1/8 weight per sample) of how long a sleeping worker took to start on a job.
         t0: std::time::Instant,
         posted: AtomicU64,
         wake_ns: AtomicU64,
@@ -257,6 +262,8 @@ mod imp {
     unsafe impl Send for Job {}
 
     impl Pool {
+        /// A pool that will use `threads` threads in total (at least 1). No thread is started here; `run` starts the
+        /// workers the first time.
         pub fn new(threads: usize) -> Pool {
             Pool {
                 threads: threads.max(1),
@@ -280,6 +287,7 @@ mod imp {
             self.sh.st.lock().unwrap_or_else(|e| e.into_inner())
         }
 
+        /// f(i) for every i in 0..n, on the workers and the calling thread; serial if another step is using the pool.
         #[allow(unsafe_code)]
         fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
             // one parallel step at a time (several sessions on one Models): the others run where they are
@@ -366,7 +374,8 @@ mod imp {
                         st.active += 1;
                         sh.active.store(st.active, Ordering::Release);
                         if slept {
-                            // how long this wake-up took (from the job's hand-out): the mean of the recent ones
+                            // how long this wake-up took (from the job's hand-out), capped at 1 ms so that one long
+                            // sleep does not skew `wake_ns`; it then moves 1/8 of the way towards this sample
                             let ns = (sh.t0.elapsed().as_nanos() as u64).saturating_sub(sh.posted.load(Ordering::Relaxed)).min(1_000_000);
                             let old = sh.wake_ns.load(Ordering::Relaxed);
                             sh.wake_ns.store((7 * old + ns) / 8, Ordering::Relaxed);
@@ -474,18 +483,22 @@ mod imp {
 mod imp {
     use alloc::vec::Vec;
 
+    /// Always 1 without std.
     pub fn threads() -> usize {
         1
     }
 
+    /// Runs `body` (there is nothing to split without std).
     pub fn serial<R>(body: impl FnOnce() -> R) -> R {
         body()
     }
 
+    /// Same as the std `chunks_mut`, always serial: `f(i, chunk i)` for each chunk of `len` values in order.
     pub fn chunks_mut<T>(out: &mut [T], len: usize, _work: usize, f: impl Fn(usize, &mut [T])) {
         out.chunks_mut(len.max(1)).enumerate().for_each(|(i, c)| f(i, c));
     }
 
+    /// Same as the std `map`, always serial: [f(0), .., f(n - 1)].
     pub fn map<T>(n: usize, _work: usize, f: impl Fn(usize) -> T) -> Vec<T> {
         (0..n).map(f).collect()
     }

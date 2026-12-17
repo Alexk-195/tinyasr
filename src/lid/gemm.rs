@@ -11,18 +11,21 @@ const NR: usize = 16; // output columns per panel
 const MR: usize = 4; // output rows per micro-kernel call
 #[cfg(not(target_arch = "aarch64"))]
 const MR: usize = 2;
-const MB: usize = 64; // rows per cache block
+const MB: usize = 64; // rows per cache block; gemm keeps one chunk (no row split) below 2 * MB rows
 
 /// Right-hand matrix packed into panels of NR output columns, k-major inside a panel, so the
 /// micro-kernel reads NR contiguous weights per k step (outer-product form, no reductions).
 pub struct Packed {
+    /// Output columns (rows of the source matrix b).
     pub n: usize,
+    /// Inner dimension (columns of the source matrix b).
     pub k: usize,
     data: Vec<f32>, // ceil(n / NR) panels x k x NR, zero-padded
 }
 
 impl Packed {
-    /// From b (n x k): row j holds the weights of output column j (PyTorch Linear layout).
+    /// From b (n x k, row-major, length n * k): row j holds the weights of output column j (PyTorch Linear layout).
+    /// Copies the values; the padding columns of the last panel are zero.
     pub fn from_rows(b: &[f32], n: usize, k: usize) -> Packed {
         let mut data = vec![0.0; n.div_ceil(NR) * k * NR];
         for j in 0..n {
@@ -34,7 +37,8 @@ impl Packed {
         Packed { n, k, data }
     }
 
-    /// From b (k x n), row-major.
+    /// From b (k x n, row-major, length k * n): the plain `a * b` layout, e.g. attention V (t x dh) with k = t.
+    /// Same packed result as `from_rows` of the transposed matrix.
     pub fn from_cols(b: &[f32], k: usize, n: usize) -> Packed {
         let mut data = vec![0.0; n.div_ceil(NR) * k * NR];
         for (p, row) in b.chunks_exact(n).enumerate() {
@@ -45,17 +49,21 @@ impl Packed {
         Packed { n, k, data }
     }
 
+    /// Panel i: the k x NR packed weights of output columns i * NR .. i * NR + NR (zero-padded past n).
     fn panel(&self, i: usize) -> &[f32] {
         &self.data[i * self.k * NR..(i + 1) * self.k * NR]
     }
 }
 
 /// out (m x n) = a (m x k) * B (+ bias per column).
+/// `a` is row-major m x k (only its first m * k values are read); `bias`, if given, has n entries.
+/// Returns a new row-major m x n Vec. Panics if `a` is shorter than m * k.
 pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
     let (n, k) = (b.n, b.k);
     assert!(a.len() >= m * k);
     let mut out = vec![0.0; m * n];
-    // row blocks, each on one thread (when the step is worth splitting): every value is computed the same way
+    // row blocks, each on one thread (when the step is worth splitting): every value is computed the same way.
+    // Split blocks are a multiple of MR rows; chunks_mut splits only when m * n * k reaches par::MIN_WORK.
     let rows = if m < 2 * MB { m.max(1) } else { crate::par::block_rows(m, m).next_multiple_of(MR) };
     crate::par::chunks_mut(&mut out, rows * n, m * n * k, |i, out| {
         gemm_rows(&a[i * rows * k..(i * rows + out.len() / n.max(1)) * k], b, bias, out)
@@ -63,6 +71,9 @@ pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
     out
 }
 
+/// Computes the rows of `a` (m = a.len() / k of them) times B into `out` (m x n, row-major).
+/// Loop order: MB-row cache blocks, then column panels, then MR-row tiles; the leftover rows (fewer than MR)
+/// use the 1-row kernel, which accumulates in the same k order, so each output value is the same either way.
 fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
     let (n, k) = (b.n, b.k);
     let m = a.len() / k;
@@ -99,6 +110,8 @@ fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
 }
 
 /// out = init + rows(a) x panel, for R rows of `a` (each k long) and one panel of NR columns.
+/// Portable version, used on every target except aarch64 and 32-bit ARM Linux/Android (the compiler vectorizes it).
+/// Plain multiply-then-add (Rust does not fuse it into an FMA), so its rounding is the same for every R.
 #[cfg(not(any(target_arch = "aarch64", all(target_arch = "arm", any(target_os = "android", target_os = "linux")))))]
 #[inline(always)]
 fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
@@ -115,7 +128,8 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
     *out = acc;
 }
 
-/// ARMv7 NEON version: R x 16 accumulators in q registers (R <= 2: 8 accumulators + 4 panel vectors + 2 broadcasts = 14 of 16 q registers).
+/// ARMv7 NEON version (32-bit ARM Linux/Android): inline asm. R x 16 accumulators in q registers (R <= 2: 8 accumulators + 4 panel vectors + 2 broadcasts = 14 of 16 q registers).
+/// Uses `vmla.f32`, which is not fused (the product is rounded before the add).
 #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
 #[inline(always)]
 #[allow(unsafe_code)]
@@ -198,7 +212,8 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
     }
 }
 
-/// NEON version: R x 16 accumulators in q registers, fused multiply-add (fmla by element).
+/// aarch64 NEON version: R x 16 accumulators in q registers, fused multiply-add (`vfmaq_f32`) of each panel vector
+/// with a broadcast of one `a` value. The accumulators start from `init` (bias or zero).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 #[allow(unsafe_code)]

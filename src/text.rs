@@ -7,8 +7,9 @@ use alloc::vec::Vec;
 
 use crate::model::{LangInfo, Token, Units};
 
-/// A word with the times (s) of its first and last token; `tw`: of its last token with a letter or digit (the model
-/// often writes trailing punctuation only once it has heard the pause after it); `lp`: log-probability of the last
+/// A word with the times (s) of its first and last token; `tw`: of its last token with a letter or digit (its first
+/// token's time if none has one; the model often writes trailing punctuation only once it has heard the pause after
+/// it); `lp`: log-probability of the last
 /// token; `ts`: each token's byte offset in `w` and time (for units inside a word, [`units`]); `join`: no space before
 /// it (a unit inside a word).
 #[derive(Clone, Debug, Default)]
@@ -25,7 +26,9 @@ pub struct W {
 /// The model's end-of-utterance token (v5.6): not text.
 pub const EOU_TOKEN: u32 = 12;
 
-/// Pieces -> words; "▁" starts a word, punctuation sticks to the word before. `t0`: time of frame 0 (s).
+/// Pieces -> words: a piece starting with "▁" starts a word; any other piece is appended to the word before it
+/// (punctuation and word-internal pieces; a first piece without "▁" starts one too). `t0`: time of frame 0 (s); a
+/// token's time is `t0 + frame × 0.04` (25 Hz frames). The EOU token is skipped and words left empty are dropped.
 pub fn words(pieces: &[String], tk: &[Token], t0: f64) -> Vec<W> {
     let mut out: Vec<W> = Vec::new();
     for k in tk.iter().filter(|k| k.id != EOU_TOKEN) {
@@ -113,12 +116,14 @@ fn khmer_units(ws: Vec<W>) -> Vec<W> {
             // (រោង|ច|ក្រ); after a written vowel it is the final (ពឹង|ផ្អែក); with the bantoc ់ it is always a final
             let before_sub = cl.get(i + 1).is_some_and(|&r| keep[i + 1] && has(r, '\u{17D2}'));
             let own = before_sub && bare(cl[i - 1]) && !has(cl[i], '\u{17CB}');
+            // the syllable before must end in a Khmer letter (not a closing mark such as ។ or ៗ) and have no final yet
             if keep[i] && bare(cl[i]) && !own && !fin[i - 1] && khmer(ch[cl[i - 1].1 - 1].1) && !matches!(ch[cl[i - 1].1 - 1].1, '\u{17D4}'..='\u{17DC}') {
                 cl[i - 1].1 = cl[i].1; // the final consonant of the syllable before
                 fin[i - 1] = true;
                 keep[i] = false;
             }
         }
+        // time of the last token that starts at or before byte `bt` of the word (the word's own time if none)
         let time = |bt: usize| w.ts.iter().rev().find(|(o, _)| *o <= bt).map_or(w.t, |x| x.1);
         for (k, &(x, y)) in cl.iter().enumerate().filter(|(i, _)| keep[*i]) {
             let (b0, b1) = (ch[x].0, ch[y - 1].0);
@@ -130,13 +135,14 @@ fn khmer_units(ws: Vec<W>) -> Vec<W> {
     out
 }
 
-/// A letter of a script written without spaces, one unit per character (CJK ideographs, kana and later blocks).
+/// A letter of a script written without spaces, one unit per character (CJK ideographs, kana and later blocks). Any
+/// alphabetic character from U+2E80 up counts, Hangul included, so only a language whose units are `Char` should use it.
 fn wide(c: char) -> bool {
     c >= '\u{2E80}' && c.is_alphabetic()
 }
 
 /// No spaces (Chinese, [`Units::Char`]): each character is a unit, timed by the token it falls in; a run of other
-/// letters or digits (with . , : % inside or after it) is one unit; punctuation stays with the unit before, an opening
+/// letters or digits (with . , : ' - % between two of its characters) is one unit; punctuation stays with the unit before, an opening
 /// quote or bracket goes with the unit after. Units after the first of a word have `join`.
 fn char_units(w: W, out: &mut Vec<W>) {
     let ch: Vec<(usize, char)> = w.w.char_indices().collect();
@@ -165,8 +171,9 @@ fn char_units(w: W, out: &mut Vec<W>) {
 }
 
 /// Word times (s) for the output, from emission times. A transducer writes a word as its sound ends, not as it begins
-/// (its first emission is ~0.2–0.4 s after the word's start): so a word ends at its last emission and begins where the
-/// previous word ended (`from` for the first), with the unvoiced frames at both ends cut off — a word after a pause
+/// (its first emission is ~0.2–0.4 s after the word's start): so a word starts at its first emission and ends at its
+/// last, both moved back by the model's delay ([`LAG`]; the end also gets one frame), but never starts before the
+/// previous word ended (`from` for the first), and unvoiced frames at both ends are cut off — a word after a pause
 /// begins where the speech does. `voiced(frame)`: the VAD flag of a 40 ms frame, None when not known (kept).
 pub fn spans(ws: &[W], mut from: f64, voiced: impl Fn(i64) -> Option<bool>) -> Vec<(f32, f32)> {
     let lag = lag();
@@ -174,9 +181,11 @@ pub fn spans(ws: &[W], mut from: f64, voiced: impl Fn(i64) -> Option<bool>) -> V
     for w in ws {
         // the emissions, moved back by the model's delay; never before the previous word
         let a0 = (((w.t - lag) / 0.04).round() as i64).max((from / 0.04).round() as i64);
+        // the last emission's own frame is included, hence the extra 0.04
         let mut b = ((w.tw.max(w.t) + 0.04 - lag) / 0.04).round() as i64;
         let mut a = a0;
         b = b.max(a + 1);
+        // debug switch (std builds only): with TINYASR_NOTRIM set to any value, the unvoiced trim is skipped
         #[cfg(feature = "std")]
         if std::env::var("TINYASR_NOTRIM").is_ok() {
             out.push((a, b));
@@ -192,7 +201,7 @@ pub fn spans(ws: &[W], mut from: f64, voiced: impl Fn(i64) -> Option<bool>) -> V
         out.push((a, b));
         from = b as f64 * 0.04;
     }
-    // words a short gap apart touch (no flicker between them in a highlight)
+    // words at most 3 frames (120 ms) apart touch (no flicker between them in a highlight)
     for i in 1..out.len() {
         if out[i].0 - out[i - 1].1 <= 3 {
             out[i - 1].1 = out[i].0;
@@ -201,10 +210,12 @@ pub fn spans(ws: &[W], mut from: f64, voiced: impl Fn(i64) -> Option<bool>) -> V
     out.into_iter().map(|(a, b)| ((a as f64 * 0.04) as f32, (b as f64 * 0.04) as f32)).collect()
 }
 
+/// The model's delay (s): [`LAG`], or the value of `TINYASR_LAG` when set (std builds only; a debugging override).
 #[cfg(feature = "std")]
 fn lag() -> f64 {
     std::env::var("TINYASR_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(LAG)
 }
+/// The model's delay (s): [`LAG`].
 #[cfg(not(feature = "std"))]
 fn lag() -> f64 {
     LAG

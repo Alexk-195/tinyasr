@@ -4,7 +4,8 @@
 //! Model: Whisper-tiny encoder (4 layers, d=384) + attention pooling + linear head over the
 //! model's languages (now: 78 languages + `other`; v15: 58 + yue + `other`; v12: 15 + `other`; v7: 125 +
 //! `nospeech`), weights
-//! stored as 4-bit integers with one fp16 scale per 32 weights (~4.4 MB file).
+//! stored as 4-bit integers with one fp16 scale per group of weights (group 32 in every tensor except conv1, which
+//! has one per output row; ~4.4 MB file).
 //! Weights are dequantized to f32 on load (~31 MB RAM).
 //!
 //! `no_std` + `alloc` without the default `std` feature; no I/O, no internal threads unless the host
@@ -35,9 +36,11 @@ use crate::par;
 /// Sample rate `predict` expects.
 
 pub const SAMPLE_RATE: u32 = 16_000;
+// Whisper's STFT: 400-sample (25 ms) Hann window, 160-sample (10 ms) hop.
 const N_FFT: usize = 400;
 const HOP: usize = 160;
 const N_BINS: usize = N_FFT / 2 + 1;
+// The encoder sees at most 30 s, the length it was trained on; longer audio is cut.
 const MAX_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
 const MAX_POS: usize = MAX_SAMPLES / HOP / 2; // 1500 encoder frames (50 per second)
 
@@ -51,6 +54,7 @@ pub enum Mode {
     Exact,
 }
 
+/// Weights of one pre-LN Whisper encoder layer. Packed matrices are PyTorch-layout (out x in); `k` has no bias.
 struct Layer {
     ln1: (Vec<f32>, Vec<f32>),
     q: Packed,
@@ -102,6 +106,7 @@ const VAD_MIN_SPEECH: usize = SAMPLE_RATE as usize / 4; // 250 ms
 const VAD_MIN_SILENCE: usize = SAMPLE_RATE as usize / 10; // 100 ms
 const VAD_PAD: usize = SAMPLE_RATE as usize / 5; // 200 ms
 
+/// Cursor over a model file. Every read is bounds-checked and fails with "model file truncated".
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -147,6 +152,7 @@ impl<'a> Reader<'a> {
                     .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                     .collect();
                 let packed = self.take(n / 2)?;
+                // element i is nibble i % 2 of byte i / 2 (low nibble first), offset by 8, times its group's scale
                 (0..n).map(|i| (((packed[i / 2] >> (4 * (i % 2))) & 15) as f32 - 8.0) * scales[i / group]).collect()
             }
             _ => return Err("unknown tensor kind"),
@@ -163,6 +169,7 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// IEEE 754 half to single precision. Exact: every fp16 value is representable in f32.
 fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) as u32) << 31;
     let exp = ((h >> 10) & 0x1f) as u32;
@@ -185,7 +192,11 @@ fn f16_to_f32(h: u16) -> f32 {
 }
 
 impl Model {
-    /// Parse a model file produced by `export_rust.py`.
+    /// Parse a model file produced by `export_rust.py`. Layout, little-endian: magic `TLID`, u32 version (1), u32 n_mels,
+    /// d, heads, n_layers, n_langs; one u32 FFN width per layer; per language a u8 length and its code (a NUL after the
+    /// code may be followed by comma-separated close languages); the raw f32 mel filter bank (n_mels x 201, no header);
+    /// then the tensors in the order read below. A tensor is a u8 kind (0 = f32, 1 = 4-bit), u32 rows, u32 cols, and for
+    /// kind 1 a u32 group size, one fp16 scale per group, then two nibbles per byte. Trailing bytes are an error.
     pub fn from_bytes(buf: &[u8]) -> Result<Model, &'static str> {
         let mut r = Reader { buf, pos: 0 };
         if r.take(4)? != b"TLID" || r.u32()? != 1 {
@@ -291,6 +302,7 @@ impl Model {
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let (mut start, mut quiet) = (None::<usize>, None::<usize>); // the stretch heard; where it went quiet
         let mut end = 0;
+        // whole chunks only: a partial tail is never scored, so a stretch still open at the end stops at the last whole chunk
         for at in (0..audio.len() / chunk).map(|i| i * chunk) {
             let p = vad.chunk(&mut st, &audio[at..at + chunk]);
             end = at + chunk;
@@ -355,8 +367,8 @@ impl Model {
         self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
     }
 
-    /// `predict` on the threads `set_threads` allows (one at a time: a second parallel prediction while one runs
-    /// runs on its own thread). The same result as `predict`.
+    /// `predict` on the threads `set_threads` allows (one parallel step at a time per model: a second parallel
+    /// prediction while one runs does its steps unsplit, on its calling thread). The same result as `predict`.
     pub fn predict_parallel(&self, audio: &[f32], mode: Mode) -> Vec<f32> {
         #[cfg(feature = "std")]
         return par::enter(self.exec.as_ref(), || self.predict(audio, mode));
@@ -372,7 +384,8 @@ impl Model {
         self.predict_resampled(audio, sample_rate, mode)
     }
 
-    /// Language codes (ISO 639-1 where one exists), in the order of `predict`'s output.
+    /// Language codes, in the order of `predict`'s output: ISO 639-1 where one exists, `yue` (639-3), `other` (the
+    /// catch-all), and `ku-Sorani` / `ku-Kurmanji` for the two Kurdish languages (`ckb` / `kmr` in the file).
     pub fn languages(&self) -> &[String] {
         &self.langs
     }
@@ -464,6 +477,7 @@ impl Model {
         let spec = gemm(&windows, frames, &self.dft, None);
         let power: Vec<f32> = spec.chunks_exact(2).map(|c| c[0] * c[0] + c[1] * c[1]).collect();
         let mut mel = gemm(&power, frames, &self.mel_filters, None);
+        // Whisper's normalization: log10 floored at 1e-10, clamped to 8 below the global max, then (x + 4) / 4
         let mut max = f32::MIN;
         for v in mel.iter_mut() {
             *v = v.max(1e-10).log10();
@@ -475,6 +489,9 @@ impl Model {
         mel
     }
 
+    /// Encoder, attention pooling and head over `mel` (`frames` x n_mels, from `log_mel`). Only the first `valid`
+    /// encoder frames (20 ms each) are pooled, so padding after the speech cannot vote. Returns the language
+    /// probabilities (softmax, one per language).
     fn classify(&self, mel: &[f32], frames: usize, valid: usize) -> Vec<f32> {
         let d = self.d;
         // conv1 (k=3, pad 1) + GELU, as a matmul over [mel channel][tap] columns
@@ -517,6 +534,7 @@ impl Model {
         let mut h = x.to_vec();
         layer_norm(&mut h, d, &l.ln1.0, &l.ln1.1);
         let mut q = gemm(&h, rows, &l.q, Some(&l.q_b));
+        // 1/sqrt(head dim) is applied to q; keys and values are computed for all t frames
         let scale = 1.0 / (dh as f32).sqrt();
         q.iter_mut().for_each(|v| *v *= scale);
         let k = gemm(&h, t, &l.k, None);
@@ -558,7 +576,8 @@ impl Model {
     }
 }
 
-/// Rows of [channel][tap] for a k=3, pad=1 convolution over time-major input (frames x ch).
+/// Rows of [channel][tap] for a k=3, pad=1 convolution over time-major input (frames x ch). Output row t reads input
+/// frames t * stride - 1 ..= t * stride + 1, with zeros outside the input.
 fn im2col(x: &[f32], frames: usize, ch: usize, out_frames: usize, stride: usize) -> Vec<f32> {
     let mut col = vec![0.0; out_frames * ch * 3];
     for (t, row) in col.chunks_exact_mut(ch * 3).enumerate() {
@@ -576,7 +595,8 @@ fn im2col(x: &[f32], frames: usize, ch: usize, out_frames: usize, stride: usize)
     col
 }
 
-/// Rows 2k / 2k+1: periodic-Hann-windowed cos / sin of frequency bin k.
+/// Rows 2k / 2k+1: periodic-Hann-windowed cos / sin of frequency bin k. The window is folded in here, so `log_mel`
+/// does no separate windowing; `log_mel` reads each (cos, sin) pair as the real and imaginary part of bin k.
 fn dft_basis() -> Vec<f32> {
     let mut b = vec![0.0; 2 * N_BINS * N_FFT];
     for k in 0..N_BINS {
@@ -631,6 +651,7 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     let half = (16.0 / cutoff).ceil() as usize; // taps per side, in input samples
     let taps = 2 * half;
     // table[phase][j]: weight of input sample (c - half + 1 + j) for output position c + phase/up
+    // above 4096 phases the fractional input position is truncated to one of 4096 slots
     let phases = up.min(4096);
     let mut table = vec![0f32; phases * taps];
     for (ph, row) in table.chunks_exact_mut(taps).enumerate() {
@@ -693,6 +714,9 @@ const DEFAULT_GROUPS: &[&[&str]] = &[
     &["th", "lo"],
 ];
 
+/// Close-language indexes per language. If the file names any sisters, those names are used (a language without
+/// names then has none); unknown names are dropped and a language is never its own sister. Otherwise
+/// `DEFAULT_GROUPS` applies.
 fn resolve_sisters(langs: &[String], names: &[Vec<String>]) -> Vec<Vec<usize>> {
     let index = |c: &str| langs.iter().position(|l| l.eq_ignore_ascii_case(c));
     if names.iter().any(|n| !n.is_empty()) {
@@ -708,6 +732,7 @@ fn resolve_sisters(langs: &[String], names: &[Vec<String>]) -> Vec<Vec<usize>> {
     out
 }
 
+/// The base subtag of a code: "uz-Cyrl" gives "uz".
 fn base(code: &str) -> &str {
     code.split(['-', '_']).next().unwrap_or(code)
 }
@@ -730,6 +755,8 @@ fn allows(allowed: &str, lang: &str) -> bool {
         || (base(allowed).len() == allowed.len() && allowed.eq_ignore_ascii_case(base(lang)))
 }
 
+/// The work behind `Model::restrict`: each disallowed language's mass goes to its most likely allowed sister, else to
+/// `other`, else is dropped; the result is renormalized. Nothing allowed: `probs` unchanged.
 fn restrict_probs(langs: &[String], sisters: &[Vec<usize>], probs: &[f32], allowed: &[&str]) -> Vec<f32> {
     let n = probs.len().min(langs.len());
     let ok: Vec<bool> = (0..n).map(|i| allowed.iter().any(|a| allows(a, &langs[i]))).collect();
@@ -755,6 +782,8 @@ fn restrict_probs(langs: &[String], sisters: &[Vec<usize>], probs: &[f32], allow
     out
 }
 
+/// Dot product over the shorter of the two. Eight accumulator lanes so the loop vectorizes; the rounding order differs
+/// from a plain loop but is fixed for a given length, so results are deterministic.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let k = a.len().min(b.len());
     let k8 = k / 8 * 8;
@@ -789,6 +818,7 @@ fn layer_norm(x: &mut [f32], d: usize, w: &[f32], b: &[f32]) {
     }
 }
 
+/// In-place softmax, shifted by the maximum for stability.
 fn softmax(x: &mut [f32]) {
     // 8 independent lanes so the reductions vectorize (float max/sum are not reassociated otherwise)
     let mut m = [f32::MIN; 8];

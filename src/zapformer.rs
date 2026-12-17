@@ -2,6 +2,10 @@
 //!
 //! Shares the TZF weight format, SIMD `Linear` / `gemm` kernels, Fbank front-end, and TDT + LSTM
 //! decoder/joiner with Zipformer2. Activations are row-major `t x channels`.
+//!
+//! "Causal" means the convolutions, the weighted means and the sequence norm only read past frames.
+//! Attention is causal only at chunk granularity when streaming (`chunk_size > 0`: a frame sees its own
+//! chunk and up to `left_chunks` earlier chunks). In full-context mode it is unmasked over the whole input.
 
 use alloc::format;
 use alloc::vec;
@@ -15,14 +19,16 @@ use crate::pool::{copy, give, zeros};
 
 const FW: usize = 19; // frequency width after the 3 front-end 3x3 convolutions
 const C3: usize = 128; // channels out of conv.5 / into ConvNeXt
-const NUM_FREQS: usize = 64;
+const NUM_FREQS: usize = 64; // complex frequencies in the relative-position basis (cos and sin columns each)
 
+/// Numerically stable softplus, `ln(1 + e^x)`, computed as `max(x, 0) + ln(1 + e^-|x|)`.
 #[inline(always)]
 fn softplus(x: f32) -> f32 {
     x.max(0.0) + ln(1.0 + exp(-x.abs()))
 }
 
-/// Swash(x) = 0.25 * softplus(4*x - 1.0) - 0.08 * x - 0.07831542175, in place.
+/// Swash(x) = 0.25 * softplus(4*x - 1.0) - 0.08 * x - 0.07831542, in place (the code literal is 0.078_315_42).
+/// Used by the front-end convolutions and ConvNeXt; the attention and FFN blocks use SiLU.
 fn swash(x: &mut [f32]) {
     map(x, |v| 0.25 * softplus(4.0 * v - 1.0) - 0.08 * v - 0.078_315_42);
 }
@@ -39,6 +45,7 @@ fn add(a: &mut [f32], b: &[f32]) {
     }
 }
 
+/// Row-major transpose: `x` is `rows x cols`, the result is `cols x rows`.
 fn transpose_2d(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut y = vec![0.0; rows * cols];
     for r in 0..rows {
@@ -64,6 +71,8 @@ fn taps<'a>(a: &mut [f32], b: Option<&[f32]>, it: impl Iterator<Item = (&'a [f32
 
 // ---------------------------------------------------------------------------------------------- norms
 
+/// RMS normalisation over each row of length `d`: `y = scale * x / sqrt(mean(x^2) + eps^2)`.
+/// `scale` and `eps` are scalars from the file; `eps` is stored unsquared.
 struct RmsNorm {
     scale: f32,
     eps2: f32,
@@ -76,6 +85,7 @@ impl RmsNorm {
         if !scale.is_finite() || !eps.is_finite() {
             return Err(SHAPE);
         }
+        // the 1e-12 floor keeps eps2 positive even when the file's eps is 0
         Ok(Self { scale, eps2: (eps * eps).max(1e-12) })
     }
 
@@ -94,6 +104,10 @@ impl RmsNorm {
     }
 }
 
+/// Causal sequence norm with a ballast prior. Frame `t` of a sequence is multiplied by
+/// `scale * sqrt(L / S) + offset`, where `S = ballast_sum + sum of mean(x^2)` over frames `0..=t` and
+/// `L = ballast_frames + t + 1`; that is `scale / RMS + offset` with the RMS taken over the ballast and the frames so far.
+/// The running sums restart at the first frame of each `apply` call, so streamed output depends on the window start.
 struct CausalSeqNorm {
     scale: f32,
     offset: f32,
@@ -110,6 +124,7 @@ impl CausalSeqNorm {
         if !scale.is_finite() || !offset.is_finite() || !ballast_rms.is_finite() || !bf_raw.is_finite() {
             return Err(SHAPE);
         }
+        // the file stores the ballast length divided by 100 (sign ignored)
         let ballast_frames = 100.0 * bf_raw.abs();
         let ballast_sum = ballast_frames * ballast_rms * ballast_rms;
         Ok(Self { scale, offset, ballast_frames, ballast_sum })
@@ -135,6 +150,8 @@ impl CausalSeqNorm {
 
 // ---------------------------------------------------------------------------------------------- frontend
 
+/// Front end: three 3x3 convolutions (`c0`..`c2`, swash after each), a ConvNeXt block (depthwise 7x7 with
+/// `dw_w`/`dw_b`, then `pw1`, swash, `pw2`, residual add of the conv output), and the output linear `out` to d0.
 struct ZapEmbed {
     c0: Linear,     // 1 -> 16, 3x3 stride (1,1) pad (0,1)
     c1: Linear,     // 16 -> 64, 3x3 stride (2,2) pad (0,0)
@@ -146,6 +163,10 @@ struct ZapEmbed {
     out: Linear, // input order (f, c) permuted at load from PyTorch's (c, f)
 }
 
+/// 3x3 convolution over a `t x f x CIN` buffer, implemented as im2col plus `lin`, then swash. Stride is `(st, sf)`
+/// in (time, freq), frequency padding is `pf` (out-of-range taps read zeros), and `pad` zero rows are added at each
+/// end in time. Returns `(buffer, t_out, f_out)`, with the buffer `(t_out + 2*pad) x f_out x n` and the `pad` rows
+/// at the start and end left as zeros.
 #[allow(clippy::too_many_arguments)]
 fn conv3_swash<const CIN: usize>(
     x: &[f32],
@@ -160,6 +181,7 @@ fn conv3_swash<const CIN: usize>(
     let cin = CIN;
     let to = (t - 3) / st + 1;
     let fo = (f + 2 * pf - 3) / sf + 1;
+    // output rows per parallel block: keeps each im2col buffer near 2^18 floats
     let tb = ((1 << 18) / (fo * 9 * cin)).max(1);
     let n = lin.n();
     let mut y = zeros((to + 2 * pad) * fo * n);
@@ -221,7 +243,8 @@ impl ZapEmbed {
         })
     }
 
-    /// Features (t x 80) -> (t' x d0), t' = (t - 7) / 2.
+    /// Features (t x 80) -> (t' x d0), t' = (t - 7) / 2 (floor; needs t >= 7). The output is scaled by 0.15 and has
+    /// no norm. The language vector is added by the caller, not here.
     fn forward(&self, feats: &[f32], t: usize) -> (Vec<f32>, usize) {
         let (x0, t0, f0) = conv3_swash::<1>(feats, t, 80, &self.c0, 1, 1, 1, 0);
         let (x1, t1, f1) = conv3_swash::<16>(&x0, t0, f0, &self.c1, 2, 2, 0, 0);
@@ -240,6 +263,7 @@ impl ZapEmbed {
             for i in i0..i0 + nb {
                 for f in 0..FW {
                     let a = &mut y[(i - i0) * row + f * C3..(i - i0) * row + (f + 1) * C3];
+                    // frequency taps outside 0..FW are zero padding (3 per side): only df in f0..f1 are summed
                     let (f0, f1) = (3usize.saturating_sub(f), 7.min(FW + 3 - f));
                     let tap = |dt: usize, df: usize| {
                         let ff = f + df - 3;
@@ -254,6 +278,7 @@ impl ZapEmbed {
             let mut h = self.pw1.apply(&y, nb * FW);
             swash(&mut h);
             let mut zb = self.pw2.apply(&h, nb * FW);
+            // residual: the conv output for these rows (the buffer starts with 3 zero pad rows)
             add(&mut zb, &rows[(3 + i0) * row..(3 + i0 + nb) * row]);
             zo.copy_from_slice(&zb);
             [y, h, zb].into_iter().for_each(give);
@@ -262,6 +287,7 @@ impl ZapEmbed {
 
         let mut out = self.out.apply(&z, tc);
         give(z);
+        // fixed output scale of the reference model
         for v in out.iter_mut() {
             *v *= 0.15;
         }
@@ -271,8 +297,12 @@ impl ZapEmbed {
 
 // ---------------------------------------------------------------------------------------------- relpos basis
 
-/// Triangular angular-frequency basis for relative lags `-(t-1)..=(t-1)`.
-/// Returns row-major `(2*t - 1) x (2 * NUM_FREQS)` where each row is `[re[0..64], im[0..64]]`.
+/// Relative-position basis for lags `-(t-1)..=(t-1)`; the lag unit is one frame of the sequence passed in.
+/// Returns row-major `(2*t - 1) x (2 * NUM_FREQS)`. Row `idx` is lag `idx - (t - 1)` and holds `[re[0..64], im[0..64]]`.
+/// Frequency `k` is `freqs[k] = pi * (e^a - 0.001)` with `a` log-spaced over `[ln 0.001, ln 1.001]`, in radians per
+/// frame. So `freqs[0] = 0`, and the grid is dense at low frequencies. Each column is the transform of a triangular
+/// spectral window peaked at `freqs[k]` (half-widths `wl[k]`, `wr[k]` reaching the neighbouring frequencies), divided
+/// by its mean width `sf[k]`. Hence lag 0 is `(1, 0)`, which the `dt == 0` branch sets directly.
 fn angular_freq_basis(t: usize) -> Vec<f32> {
     let low = 0.001f64;
     let lo = low.ln();
@@ -322,6 +352,7 @@ fn angular_freq_basis(t: usize) -> Vec<f32> {
 
 // ---------------------------------------------------------------------------------------------- blocks
 
+/// Feed-forward block `out_proj(SiLU(in_proj(x)))`. The caller adds the result to the residual.
 struct ZapFfn {
     in_proj: Linear,
     out_proj: Linear, // ActivationAndLinear(SiLU)
@@ -343,10 +374,13 @@ impl ZapFfn {
     }
 }
 
+/// Causal convolution module. `in_proj` gives a value half and a sigmoid gate. The value half goes through a causal
+/// depthwise conv of length `kernel` (zero history at the start of the sequence) plus a per-channel causal running
+/// mean, is multiplied by the gate, then SiLU and `out_proj`. `kernel` is the stack's `cnn_module_kernel`.
 struct ZapConv {
     in_proj: Linear,
     dw_w: Vec<f32>, // kernel x dim (tap-major)
-    wm_w: Vec<f32>, // dim
+    wm_w: Vec<f32>, // per-channel weight of the causal running mean
     out_proj: Linear, // ActivationAndLinear(SiLU)
     dim: usize,
     kernel: usize,
@@ -368,7 +402,7 @@ impl ZapConv {
         let d = self.dim;
         let k = self.kernel;
         let left_pad = k - 1;
-        // input_scale = 3.0
+        // fixed input scale of the reference model, applied before in_proj
         let mut xs = copy(x);
         for v in xs.iter_mut() {
             *v *= 3.0;
@@ -376,7 +410,7 @@ impl ZapConv {
         let xy = self.in_proj.apply(&xs, t);
         give(xs);
 
-        // Split (x_part, y_gate) and compute causal cumsum for weighted_mean
+        // Split into the value half x_part and the sigmoid gate y_gate
         let mut x_part = zeros(t * d);
         let mut y_gate = zeros(t * d);
         for i in 0..t {
@@ -424,10 +458,15 @@ impl ZapConv {
     }
 }
 
+/// Multi-head relative-position attention with a value/gate branch and a causal weighted mean.
+/// Q, K and the relative-position query P come from `qkp_in_proj(in_norm(x_qkp))`, laid out per frame as
+/// `[Q | K | P]` (`heads*qd`, `heads*qd`, `heads*pd`). K is scaled by `1/sqrt(qd)`; P is not. The value/gate branch
+/// reads `x_vg` with no norm; `vg_in_proj` gives `[V | v-gate | out-gate]` (`heads*vd` each), and V is multiplied
+/// by sigmoid(v-gate). The output is `out_proj((attn + weighted_mean(V)) * sigmoid(out-gate))`.
 struct ZapAttn {
     in_norm: RmsNorm,
     qkp_in_proj: Linear,
-    rel_w: Vec<f32>, // heads * pd * (2*NUM_FREQS)
+    rel_w: Vec<f32>, // (heads, pd, 2*NUM_FREQS) row-major: coefficients over the relative-position basis
     vg_in_proj: Linear,
     wm_w: Vec<f32>, // heads * vd
     out_proj: Linear,
@@ -454,6 +493,8 @@ impl ZapAttn {
         })
     }
 
+    /// `x_qkp`: the layer input before FF1 (t x dim), used for Q/K/P. `x_vg`: the input after FF1 (t x dim), used for
+    /// V and the gates. Returns t x dim.
     fn forward(
         &self,
         x_qkp: &[f32],
@@ -462,7 +503,7 @@ impl ZapAttn {
         dim: usize,
         basis: &[f32], // (2*t - 1) x (2*NUM_FREQS)
         chunk_s: usize, // 0 = full context, >0 = chunk size at this stack's rate
-        left_chunks: usize,
+        left_chunks: usize, // left-context chunks a query may see (used only when chunk_s > 0)
     ) -> Vec<f32> {
         let (h, qd, pd, vd) = (self.heads, self.qd, self.pd, self.vd);
         let qdim = h * qd;
@@ -513,7 +554,7 @@ impl ZapAttn {
         let k_scale = 1.0 / (qd as f32).sqrt();
         let mut out_v = zeros(t * vdim);
 
-        // Process heads (can run in parallel over heads via par::for_each if desired; each head is independent!)
+        // Heads are independent; they run in parallel via par::chunks_mut, one head per slot of head_outs
         let mut head_outs = vec![vec![0.0f32; t * vd]; h];
         crate::par::chunks_mut(&mut head_outs, 1, h * t * t * (qd + vd), |hi, slice| {
             let out_h = &mut slice[0];
@@ -543,7 +584,8 @@ impl ZapAttn {
             let rwb_p = Packed::from_rows(&rwb_ht, n_lags, pd);
             let pos_all = gemm(&ph, t, &rwb_p, None);
 
-            // Add strided pos_scores, apply chunk mask if streaming, softmax each row
+            // Add the relative-position scores (read diagonally from pos_all: lag = key - query), mask keys outside
+            // the chunk window when streaming, softmax each row
             for i in 0..t {
                 let srow = &mut scores[i * t..(i + 1) * t];
                 let prow = &pos_all[i * n_lags + (t - 1 - i)..i * n_lags + (t - 1 - i) + t];
@@ -557,6 +599,7 @@ impl ZapAttn {
                 let mut mx = f32::NEG_INFINITY;
                 for j in 0..t {
                     let mut v = srow[j] + prow[j];
+                    // -1000 instead of -inf: exp(-1000 - max) underflows to 0 after the max shift
                     if j < lo_j || j >= hi_j {
                         v = -1000.0;
                     }
@@ -595,6 +638,7 @@ impl ZapAttn {
         give(rwb);
         give(v_all);
 
+        // attention output plus causal weighted mean, times the output gate
         for i in 0..t * vdim {
             out_v[i] = (out_v[i] + wm[i]) * g_out[i];
         }
@@ -607,6 +651,8 @@ impl ZapAttn {
     }
 }
 
+/// One Zapformer layer: FF1, attention, then (only when the stack has a conv module) conv and FF2. The block sum is
+/// mixed with the input as `src_orig + 0.25 * delta`, then `CausalSeqNorm` and a clamp to [-5, 5] are applied.
 struct ZapLayer {
     ff1: ZapFfn,
     attn: ZapAttn,
@@ -616,6 +662,8 @@ struct ZapLayer {
 }
 
 impl ZapLayer {
+    /// Updates `src` (t x dim) in place. `basis` is from `angular_freq_basis(t)`; `chunk_s` and `left_chunks` are
+    /// passed to the attention as in `ZapAttn::forward`.
     fn forward(
         &self,
         src: &mut [f32],
@@ -662,21 +710,27 @@ impl ZapLayer {
     }
 }
 
+/// One stack at downsampling `ds`. `x_full` (t_pad x d0) is viewed as t x (d0*ds) and projected to `dim` by `proj`.
+/// The layers run on that projection (scaled by `input_scale`). Their outputs are summed with `residual_scales`
+/// into a bypass, which `proj_t` maps back up to d0*ds and adds to the stack input.
 struct ZapStack {
     ds: usize,
     dim: usize,
     proj: Linear,   // (dim x d0*ds)
-    proj_t: Linear, // (d0*ds x dim)
+    proj_t: Linear, // (d0*ds x dim): transpose of proj, not a separate tensor in the file
     input_scale: f32,
-    residual_scales: Vec<f32>, // nl + 1
+    residual_scales: Vec<f32>, // nl + 1: bypass weight of the projected input, then one per layer output
     layers: Vec<ZapLayer>,
 }
 
 impl ZapStack {
+    /// Adds this stack's output to `x_full` (t_pad x d0, in place). `chunk_size` is in 50 Hz frames (0 = full context)
+    /// and `left_chunks` is the number of left-context chunks. `encode` pads `t_pad` to a multiple of `ds_max`.
     fn forward(&self, x_full: &mut [f32], t_pad: usize, d0: usize, chunk_size: usize, left_chunks: usize) {
         let t = t_pad / self.ds;
         let full_dim = d0 * self.ds;
         let dim = self.dim;
+        // chunk size at this stack's rate, floored. Below ds the chunk mask is silently disabled (full context).
         let chunk_s = if chunk_size >= self.ds { chunk_size / self.ds } else { 0 };
 
         // Zero-copy downsample_by: x_full (t_pad x d0) is ALREADY row-major (t x (ds * d0))!
@@ -684,6 +738,7 @@ impl ZapStack {
         let mut bypass = vec![0.0f32; t * dim];
         let r0 = self.residual_scales[0];
         let isc = self.input_scale;
+        // the bypass keeps the unscaled projection; the layers see it multiplied by input_scale
         for i in 0..t * dim {
             bypass[i] = r0 * src[i];
             src[i] *= isc;
@@ -709,17 +764,27 @@ impl ZapStack {
 
 // ---------------------------------------------------------------------------------------------- encoder
 
+/// Zapformer encoder: 50 Hz fbank features in, frames of `enc_dim` out at 100 / (2 * out_ds) Hz (25 Hz for out_ds = 2).
+/// Built with `load`; `encode` is the only entry point, called by `Model::encode_full` and by the streaming path.
 pub struct ZapEncoder {
     embed: ZapEmbed,
     stacks: Vec<ZapStack>,
     out_norm: RmsNorm,
+    /// Front-end width and the width of the stack input rows (`encoder_dim.0`).
     pub d0: usize,
+    /// Output frame width, `d0 * out_ds`.
     pub enc_dim: usize,
+    /// Largest stack downsampling factor; `encode` pads the input to a multiple of it.
     ds_max: usize,
+    /// Final output downsampling; each output frame is `out_ds` consecutive d0-wide rows.
     out_ds: usize,
 }
 
 impl ZapEncoder {
+    /// Reads the config (`n_stacks`, `encoder_dim.{s}`, `num_encoder_layers.{s}`, `downsampling_factor.{s}`,
+    /// `num_heads.{s}`, `query_head_dim.{s}`, `value_head_dim.{s}`, `pos_head_dim.{s}`, `cnn_module_kernel.{s}`;
+    /// `output_downsampling_factor` defaults to 2) and the tensors under `encoder_embed.*`, `encoder.encoders.{s}.*`
+    /// and `encoder.out_norm`. A stack with `cnn_module_kernel` 0 has no conv module and no FF2.
     pub(crate) fn load(w: &mut Tensors) -> R<Self> {
         let ns = w.c("n_stacks", 1, 16)?;
         let d0 = w.c("encoder_dim.0", 4, 4096)?;
@@ -791,8 +856,10 @@ impl ZapEncoder {
         Ok(Self { embed, stacks, out_norm, d0, enc_dim, ds_max, out_ds })
     }
 
-    /// Encode fbank features `(t x 80)` -> `(t_out x enc_dim)`.
-    /// `chunk_size == 0` runs full-context; `chunk_size > 0` runs causal chunked streaming with `left_frames`.
+    /// Encode fbank features `(t x 80)` -> `(t_out x enc_dim)`, with `t_out = ceil(t' / out_ds)` and `t' = (t - 7) / 2`.
+    /// Returns an empty result for `t < 7`, a short `feats`, or a `lang_vec` not `d0` long.
+    /// `chunk_size == 0` runs full-context. `chunk_size > 0` runs chunk-causal attention, with `chunk_size` and
+    /// `left_frames` both in 50 Hz frames, so `left_frames / chunk_size` chunks of left context.
     pub fn encode(&self, feats: &[f32], t: usize, lang_vec: &[f32], chunk_size: usize, left_frames: usize) -> (Vec<f32>, usize) {
         if t < 7 || feats.len() < t * 80 || lang_vec.len() != self.d0 {
             return (Vec::new(), 0);
@@ -804,7 +871,7 @@ impl ZapEncoder {
         let d0 = self.d0;
         e.chunks_exact_mut(d0).for_each(|r| add(r, lang_vec));
 
-        // Pad to multiple of ds_max by repeating the last frame
+        // Pad to multiple of ds_max by repeating the last frame. The padded rows are not masked and take part in attention.
         let t_pad = tc.div_ceil(self.ds_max) * self.ds_max;
         if t_pad > tc {
             let last = e[(tc - 1) * d0..tc * d0].to_vec();
