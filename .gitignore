@@ -1,3 +1,5 @@
 target/
 examples/
 Cargo.lock
+__pycache__/
+*.pyc

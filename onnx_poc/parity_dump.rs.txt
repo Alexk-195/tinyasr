@@ -1,0 +1,31 @@
+// Scratch test for a COPY of the tinyasr tree (append to its src/lib.rs, run with PD_MODEL / PD_AUDIO / PD_OUT / PD_LANG set:
+// cargo test --release --lib parity_dump). Dumps fbank, full-context encoder output and the greedy tokens. Not part of the repo.
+#[cfg(test)]
+mod parity_dump {
+    //! Scratch test (not part of the repository): dumps fbank, encoder output and greedy tokens for a raw f32 file.
+    use crate::fbank::Fbank;
+    use crate::model::Model;
+    use std::io::Write;
+
+    #[test]
+    fn dump() {
+        let (Ok(m), Ok(a), Ok(out)) = (std::env::var("PD_MODEL"), std::env::var("PD_AUDIO"), std::env::var("PD_OUT")) else { return };
+        let lang: usize = std::env::var("PD_LANG").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let model = Model::from_bytes(&std::fs::read(m).unwrap()).unwrap();
+        let raw = std::fs::read(a).unwrap();
+        let audio: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let t = Fbank::num_frames(audio.len());
+        let feats = Fbank::new().frames(&audio, 0, t);
+        let (enc, te) = model.encode_full(&feats, t, lang);
+        let toks = model.search(&enc, te, lang, 1, false);
+        let w = |name: &str, v: &[f32]| {
+            let mut f = std::fs::File::create(format!("{out}.{name}")).unwrap();
+            for x in v { f.write_all(&x.to_le_bytes()).unwrap(); }
+        };
+        w("fbank", &feats);
+        w("enc", &enc);
+        let mut f = std::fs::File::create(format!("{out}.tokens")).unwrap();
+        writeln!(f, "{t} {te}").unwrap();
+        for k in &toks { writeln!(f, "{} {} {}", k.id, k.frame, k.logp).unwrap(); }
+    }
+}
